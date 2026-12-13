@@ -90,6 +90,7 @@ def _make_digit_pairs(out s: Array[SIMD[DType.uint8, 2], 100]):
         )
 
 
+@always_inline
 def _int_digits(v: UInt64) -> Int:
     """Decimal digit count. Unrolled compare ladder, no division."""
     if v < 10:
@@ -232,6 +233,7 @@ struct JsonWriter(Movable):
         self.ensure(1)
         self._put(c)
 
+    @always_inline
     def write_bytes(mut self, data: Span[UInt8, _]):
         var n = len(data)
         if n == 0:
@@ -242,6 +244,43 @@ struct JsonWriter(Movable):
             src=data.unsafe_ptr(),
             count=n,
         )
+        self.pos += n
+
+    @always_inline
+    def write_comptime_bytes[s: StaticString](mut self):
+        """Emit a compile-time constant byte sequence with unrolled word stores.
+        """
+        comptime n = s.byte_length()
+        comptime if n == 0:
+            return
+        self.ensure(n)
+        var dst = self.buf.unsafe_ptr().unsafe_offset(self.pos)
+        var src = s.unsafe_ptr()
+        comptime if n <= 32:
+            comptime full8 = n // 8
+            comptime for i in range(full8):
+                comptime off = i * 8
+                dst.unsafe_store[width=8, alignment=1](
+                    off, src.unsafe_load[width=8, alignment=1](off)
+                )
+            comptime rem8 = n - full8 * 8
+            comptime off8 = full8 * 8
+            comptime if rem8 >= 4:
+                dst.unsafe_store[width=4, alignment=1](
+                    off8, src.unsafe_load[width=4, alignment=1](off8)
+                )
+            comptime rem4 = rem8 - (4 if rem8 >= 4 else 0)
+            comptime off4 = off8 + (4 if rem8 >= 4 else 0)
+            comptime if rem4 >= 2:
+                dst.unsafe_store[width=2, alignment=1](
+                    off4, src.unsafe_load[width=2, alignment=1](off4)
+                )
+            comptime rem2 = rem4 - (2 if rem4 >= 2 else 0)
+            comptime off2 = off4 + (2 if rem4 >= 2 else 0)
+            comptime if rem2 == 1:
+                dst.unsafe_offset(off2)[] = src.unsafe_offset(off2)[]
+        else:
+            unsafe_memcpy(dest=dst, src=src, count=n)
         self.pos += n
 
     @always_inline
@@ -258,15 +297,18 @@ struct JsonWriter(Movable):
 
     # --- scalars -----------------------------------------------------
 
+    @always_inline
     def write_null(mut self):
-        self.write_literal("null")
+        self.write_comptime_bytes["null"]()
 
+    @always_inline
     def write_bool(mut self, b: Bool):
         if b:
-            self.write_literal("true")
+            self.write_comptime_bytes["true"]()
         else:
-            self.write_literal("false")
+            self.write_comptime_bytes["false"]()
 
+    @always_inline
     def write_int(mut self, v: Int64):
         """Decimal integer, written backwards two digits at a time.
 
@@ -281,6 +323,7 @@ struct JsonWriter(Movable):
         var mag = (UInt64(0) - UInt64(v)) if neg else UInt64(v)
         self._write_digits(mag, neg)
 
+    @always_inline
     def write_uint(mut self, v: UInt64):
         """Decimal integer above the signed range.
 
@@ -295,6 +338,31 @@ struct JsonWriter(Movable):
 
     @always_inline
     def _write_digits(mut self, mag: UInt64, negative: Bool):
+        if mag < 10_000:
+            self.ensure(5)
+            if negative:
+                self._put(UInt8(0x2D))
+            var v = Int(mag)
+            var dst = self.buf.unsafe_ptr().unsafe_offset(self.pos)
+            if v < 10:
+                dst[] = UInt8(0x30 + v)
+                self.pos += 1
+            elif v < 100:
+                dst.unsafe_store[width=2, alignment=1](0, _digit_pair(v))
+                self.pos += 2
+            elif v < 1_000:
+                var hi = v // 100
+                var lo = v - hi * 100
+                dst[] = UInt8(0x30 + hi)
+                dst.unsafe_store[width=2, alignment=1](1, _digit_pair(lo))
+                self.pos += 3
+            else:
+                var hi = v // 100
+                var lo = v - hi * 100
+                dst.unsafe_store[width=2, alignment=1](0, _digit_pair(hi))
+                dst.unsafe_store[width=2, alignment=1](2, _digit_pair(lo))
+                self.pos += 4
+            return
         var digits = _int_digits(mag)
         self.ensure(digits + 1)
         if negative:
@@ -307,14 +375,10 @@ struct JsonWriter(Movable):
             var r = Int(x % 100)
             x //= 100
             write -= 2
-            var pair = _digit_pair(r)
-            base.unsafe_offset(write)[] = pair[0]
-            base.unsafe_offset(write + 1)[] = pair[1]
+            base.unsafe_store[width=2, alignment=1](write, _digit_pair(r))
         if x >= 10:
             write -= 2
-            var pair = _digit_pair(Int(x))
-            base.unsafe_offset(write)[] = pair[0]
-            base.unsafe_offset(write + 1)[] = pair[1]
+            base.unsafe_store[width=2, alignment=1](write, _digit_pair(Int(x)))
         else:
             write -= 1
             base.unsafe_offset(write)[] = UInt8(0x30 + Int(x))
@@ -421,6 +485,7 @@ struct JsonWriter(Movable):
             self._put(pair[0])
             self._put(pair[1])
 
+    @always_inline
     def write_string[
         ascii_only: Bool = False, solidus: Bool = False
     ](mut self, s: String):
@@ -441,39 +506,77 @@ struct JsonWriter(Movable):
         """
         self.write_string_span[ascii_only, solidus](s.as_bytes())
 
+    @always_inline
     def write_string_span[
         ascii_only: Bool = False, solidus: Bool = False
     ](mut self, b: Span[UInt8, _]):
-        """A quoted, escaped JSON string literal.
+        """A quoted, escaped JSON string literal in one fused SIMD pass.
 
-        One pass, not two. The scan that decides whether anything
-        needs escaping used to be separate from the copy, so every
-        string was read twice even though the scan already knows
-        where the clean run ends. Here the first chunk with something
-        to escape hands straight over to the escape path, which
-        restarts from the beginning; a string with no escapes -- the
-        usual case -- is a quote, one memcpy and a quote.
+        Loads each vector chunk once, checks for quote / backslash /
+        control bytes in registers, and stores it straight into the
+        output buffer. Only if an escape byte is encountered does it
+        rewind and take the cold escape path.
         """
         comptime if ascii_only:
             self._write_string_ascii[solidus](b)
             return
-        var n = len(b)
         comptime if solidus:
             self._write_string_escaped[True](b)
             return
-        if needs_escape(b):
-            self._write_string_escaped[False](b)
-            return
+        var n = len(b)
         self.ensure(n + 2)
-        self._put(_QUOTE)
-        if n > 0:
-            unsafe_memcpy(
-                dest=self.buf.unsafe_ptr().unsafe_offset(self.pos),
-                src=b.unsafe_ptr(),
-                count=n,
-            )
-            self.pos += n
-        self._put(_QUOTE)
+        var start_pos = self.pos
+        var base = self.buf.unsafe_ptr().unsafe_offset(start_pos)
+        base[] = _QUOTE
+        var dst = base.unsafe_offset(1)
+        var src = b.unsafe_ptr()
+        var i = 0
+        var q = SIMD[DType.uint8, _SCAN_W](_QUOTE)
+        var bs = SIMD[DType.uint8, _SCAN_W](_BACKSLASH)
+        var sp = SIMD[DType.uint8, _SCAN_W](_SPACE)
+        while i + _SCAN_W <= n:
+            var chunk = src.unsafe_load[width=_SCAN_W, alignment=1](i)
+            var hit = chunk.eq(q) | chunk.eq(bs) | chunk.lt(sp)
+            if Int(pack_bits(hit)) != 0:
+                self._write_string_escaped[False](b)
+                return
+            dst.unsafe_store[width=_SCAN_W, alignment=1](i, chunk)
+            i += _SCAN_W
+        comptime if _SCAN_W > 16:
+            if i + 16 <= n:
+                var chunk16 = src.unsafe_load[width=16, alignment=1](i)
+                var hit16 = (
+                    chunk16.eq(SIMD[DType.uint8, 16](_QUOTE))
+                    | chunk16.eq(SIMD[DType.uint8, 16](_BACKSLASH))
+                    | chunk16.lt(SIMD[DType.uint8, 16](_SPACE))
+                )
+                if Int(pack_bits(hit16)) != 0:
+                    self._write_string_escaped[False](b)
+                    return
+                dst.unsafe_store[width=16, alignment=1](i, chunk16)
+                i += 16
+        comptime if _SCAN_W > 8:
+            if i + 8 <= n:
+                var chunk8 = src.unsafe_load[width=8, alignment=1](i)
+                var hit8 = (
+                    chunk8.eq(SIMD[DType.uint8, 8](_QUOTE))
+                    | chunk8.eq(SIMD[DType.uint8, 8](_BACKSLASH))
+                    | chunk8.lt(SIMD[DType.uint8, 8](_SPACE))
+                )
+                if Int(pack_bits(hit8)) != 0:
+                    self._write_string_escaped[False](b)
+                    return
+                dst.unsafe_store[width=8, alignment=1](i, chunk8)
+                i += 8
+        while i < n:
+            var c = src.unsafe_offset(i)[]
+            if c == _QUOTE or c == _BACKSLASH or c < _SPACE:
+                self._write_string_escaped[False](b)
+                return
+            dst.unsafe_offset(i)[] = c
+            i += 1
+        dst.unsafe_offset(n)[] = _QUOTE
+        self.pos = start_pos + n + 2
 
     def _write_string_escaped[
         solidus: Bool = False

@@ -122,6 +122,18 @@ comptime _JsonStruct = Defaultable & Movable & Deinitable
 # holding its data pointer, length and capacity.
 
 
+trait JsonWriteable:
+    """Direct streaming JSON emission into a `JsonWriter`.
+
+    Implement this on zero-copy view or projection structs that need to
+    stream fields or computed arrays into a `JsonWriter` without
+    allocating an intermediate `Value` tree or copying containers.
+    """
+
+    def write_json(self, mut w: JsonWriter) raises:
+        ...
+
+
 trait _JsonEmit:
     """Emit self as JSON into a writer. Internal."""
 
@@ -129,12 +141,67 @@ trait _JsonEmit:
         ...
 
 
+struct JsonStr[o: ImmOrigin](Copyable, JsonWriteable):
+    """Zero-copy borrowed string view for reflection-based JSON emission."""
+
+    var bytes: Span[UInt8, Self.o]
+
+    @always_inline
+    def __init__(out self, s: StringSlice[Self.o]):
+        self.bytes = s.as_bytes()
+
+    @always_inline
+    def __init__(out self, bytes: Span[UInt8, Self.o]):
+        self.bytes = bytes
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        w.write_string_span(self.bytes)
+
+
+struct JsonSlice[T: AnyType, o: ImmOrigin](Copyable, JsonWriteable):
+    """Zero-copy borrowed sequence view for reflection-based JSON emission."""
+
+    var data: Span[Self.T, Self.o]
+
+    @always_inline
+    def __init__(out self, data: Span[Self.T, Self.o]):
+        self.data = data
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        w.write_byte(UInt8(0x5B))
+        var n = len(self.data)
+        var ptr = self.data.unsafe_ptr()
+        for i in range(n):
+            if i > 0:
+                w.write_byte(UInt8(0x2C))
+            _ser_into(w, ptr.unsafe_offset(i)[])
+        w.write_byte(UInt8(0x5D))
+
+
+struct RawJson[o: ImmOrigin](Copyable, JsonWriteable):
+    """Pre-formatted raw JSON bytes emitted verbatim into a `JsonWriter`."""
+
+    var bytes: Span[UInt8, Self.o]
+
+    @always_inline
+    def __init__(out self, bytes: Span[UInt8, Self.o]):
+        self.bytes = bytes
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        w.write_bytes(self.bytes)
+
+
 __extension String(_JsonEmit):
+    @always_inline
     def emit_json(self, mut w: JsonWriter) raises:
         w.write_string_span(self.as_bytes())
 
 
 __extension Bool(_JsonEmit):
+    @always_inline
     def emit_json(self, mut w: JsonWriter) raises:
         w.write_bool(self)
 
@@ -172,6 +239,7 @@ __extension SIMD(_JsonEmit):
 
 
 __extension List(_JsonEmit):
+    @always_inline
     def emit_json(self, mut w: JsonWriter) raises:
         w.write_byte(UInt8(0x5B))
         for i in range(len(self)):
@@ -182,6 +250,7 @@ __extension List(_JsonEmit):
 
 
 __extension Optional(_JsonEmit):
+    @always_inline
     def emit_json(self, mut w: JsonWriter) raises:
         if self:
             _ser_into(w, self.value())
@@ -444,6 +513,7 @@ def serialize_json[T: AnyType, pretty: Bool = False](value: T) raises -> String:
     return w^.finish_string()
 
 
+@always_inline
 def serialize_json_into[T: AnyType](mut w: JsonWriter, value: T) raises:
     """Serialize into a writer the caller owns.
 
@@ -624,6 +694,8 @@ def _ser_into[T: AnyType](mut w: JsonWriter, value: T) raises:
     """
     comptime if T == String:
         w.write_string(rebind[String](value))
+    elif T == StaticString:
+        w.write_string_span(rebind[StaticString](value).as_bytes())
     elif T == Int:
         w.write_int(Int64(rebind[Int](value)))
     elif T == Bool:
@@ -650,6 +722,8 @@ def _ser_into[T: AnyType](mut w: JsonWriter, value: T) raises:
         w.write_uint(UInt64(rebind[UInt16](value)))
     elif T == UInt8:
         w.write_uint(UInt64(rebind[UInt8](value)))
+    elif conforms_to(T, JsonWriteable):
+        rebind[downcast[T, JsonWriteable]](value).write_json(w)
     elif conforms_to(T, JsonSerializable):
         ref custom = rebind[downcast[T, JsonSerializable]](value)
         write_value(w, custom.to_json_value())
@@ -663,39 +737,30 @@ def _ser_into[T: AnyType](mut w: JsonWriter, value: T) raises:
         )
 
 
+@always_inline
 def _ser_struct_into[T: AnyType](mut w: JsonWriter, value: T) raises:
     """Emit a struct as an object, unrolled at compile time.
 
-    The field count and names are comptime, so the separator decision
-    is too -- there is no runtime comma branching. The key is emitted
-    from the comptime name's bytes directly: a struct field name is a
-    Mojo identifier, so it never needs escaping, and building a
-    `String` for it would allocate once per field per record.
-
-    Separators are emitted under a comptime branch, so an unrolled
-    struct costs no runtime comma decision at all. Routing them
-    through the writer's indent-aware container helpers instead turned
-    each one into a runtime branch and made this shape 45% slower --
-    which is why indentation is a separate pass rather than a mode of
-    this one.
+    The field count and names are comptime, so each field's complete
+    framing prefix (`{"<name>":` for field 0, `,"<name>":` for the
+    rest) is baked at compile time and emitted with unrolled word
+    stores -- zero runtime comma branches and one write per key.
     """
     comptime field_count = reflect[T].field_count()
     comptime field_names = reflect[T].field_names()
     comptime field_types = reflect[T].field_types()
 
-    w.write_byte(UInt8(0x7B))
-    comptime for idx in range(field_count):
-        comptime if idx > 0:
-            w.write_byte(UInt8(0x2C))
-        comptime field_name = field_names[idx]
-        comptime field_type = field_types[idx]
-        w.write_byte(UInt8(0x22))
-        w.write_bytes(field_name.as_bytes())
-        w.write_byte(UInt8(0x22))
-        w.write_byte(UInt8(0x3A))
-        ref field = reflect[T].field_ref[idx](value)
-        _ser_into[field_type](w, rebind[field_type](field))
-    w.write_byte(UInt8(0x7D))
+    comptime if field_count == 0:
+        w.write_comptime_bytes["{}"]()
+    else:
+        comptime for idx in range(field_count):
+            comptime field_name = field_names[idx]
+            comptime field_type = field_types[idx]
+            comptime prefix = (('{"' if idx == 0 else ',"') + field_name + '":')
+            w.write_comptime_bytes[prefix]()
+            ref field = reflect[T].field_ref[idx](value)
+            _ser_into[field_type](w, rebind[field_type](field))
+        w.write_byte(UInt8(0x7D))
 
 
 # ===================================================================

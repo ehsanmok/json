@@ -2,13 +2,18 @@
 
 from std.testing import assert_equal, assert_true, assert_raises
 from std.collections import Optional, List, Dict
-from json import loads, Value, Null
+from json import loads, Value, Null, JsonWriter
 from json.reflection import (
     serialize_json,
+    serialize_json_into,
     serialize_value,
     deserialize_json,
     deserialize_value,
     try_deserialize_json,
+    JsonWriteable,
+    JsonStr,
+    JsonSlice,
+    RawJson,
     JsonSerializable,
     JsonDeserializable,
 )
@@ -958,6 +963,48 @@ def test_error_inside_a_list_names_the_element() raises:
     print("  test_error_inside_a_list_names_the_element passed")
 
 
+@fieldwise_init
+struct _BorrowedRecord[o1: ImmOrigin, o2: ImmOrigin, o3: ImmOrigin](Copyable):
+    var id: Int
+    var label: JsonStr[Self.o1]
+    var tags: JsonSlice[String, Self.o2]
+    var meta: RawJson[Self.o3]
+
+
+struct _StreamedPair(JsonWriteable):
+    var a: Int
+    var b: Int
+
+    def __init__(out self, a: Int, b: Int):
+        self.a = a
+        self.b = b
+
+    def write_json(self, mut w: JsonWriter) raises:
+        w.write_comptime_bytes['{"sum":']()
+        w.write_int(Int64(self.a + self.b))
+        w.write_byte(UInt8(0x7D))
+
+
+def test_zero_copy_views_and_writeable() raises:
+    var label = String('he"llo')
+    var tags = List[String]()
+    tags.append("a")
+    tags.append("b")
+    var raw = String("[1,2]")
+    var rec = _BorrowedRecord(
+        42,
+        JsonStr(label.as_bytes()),
+        JsonSlice(Span(tags)),
+        RawJson(raw.as_bytes()),
+    )
+    assert_equal(
+        serialize_json(rec),
+        '{"id":42,"label":"he\\"llo","tags":["a","b"],"meta":[1,2]}',
+    )
+    assert_equal(serialize_json(_StreamedPair(13, 29)), '{"sum":42}')
+    print("  test_zero_copy_views_and_writeable passed")
+
+
 def main() raises:
     print("Running reflection-based serde tests...")
     print()
@@ -1037,6 +1084,7 @@ def main() raises:
     test_error_inside_a_list_names_the_element()
     test_serialize_list_of_float64()
     test_round_trip_list_of_float64()
+    test_zero_copy_views_and_writeable()
     print()
 
     print("All reflection serde tests passed!")
