@@ -363,11 +363,7 @@ struct ArrayStreamingParser:
         if (
             found_start
             and depth == 0
-            and (
-                self._eof
-                or "," in self._buffer
-                or "]" in self._buffer
-            )
+            and (self._eof or "," in self._buffer or "]" in self._buffer)
         ):
             return True
 

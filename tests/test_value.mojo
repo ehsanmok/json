@@ -493,9 +493,7 @@ def test_len_of_scalar_raises() raises:
         _ = len(Value(1))
     except e:
         raised = True
-        assert_true(
-            "integer" in String(e), "the error names the type found"
-        )
+        assert_true("integer" in String(e), "the error names the type found")
     assert_true(raised, "len of a number must raise")
 
     raised = False
