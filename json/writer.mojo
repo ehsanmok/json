@@ -412,7 +412,7 @@ struct JsonWriter(Movable):
         var bits = bitcast[DType.uint64](v)
         if (bits >> 63) != 0:
             self._put(UInt8(0x2D))
-        var magnitude = bitcast[DType.float64](bits & (UInt64.MAX >> 1))
+        var magnitude = bitcast[DType.float64](bits & (UInt64.max >> 1))
 
         if magnitude == 0.0:
             self._put(UInt8(0x30))
@@ -828,11 +828,9 @@ struct JsonWriter(Movable):
         var unit = self.indent.byte_length()
         if unit == 0:
             return
-        # Read the indent through a raw pointer: a `Span` borrowed from
-        # `self.indent` would alias the `mut self` the writes need.
-        var src = self.indent.unsafe_ptr()
         self.ensure(1 + self.depth * unit)
         self._put(UInt8(0x0A))
+        var src = self.indent.unsafe_ptr()
         var dest = self.buf.unsafe_ptr()
         for _ in range(self.depth):
             unsafe_memcpy(

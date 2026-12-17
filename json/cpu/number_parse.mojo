@@ -173,7 +173,7 @@ def _checked_uint(
     var acc: UInt64 = 0
     for i in range(start, end):
         var d = UInt64(bytes[i]) - UInt64(ord("0"))
-        if acc > (UInt64.MAX - d) // 10:
+        if acc > (UInt64.max - d) // 10:
             return (UInt64(0), False)
         acc = acc * 10 + d
     return (acc, True)
@@ -322,12 +322,12 @@ def scan_number(
             )
             return NumberToken(NUM_FLOAT, NUM_ERR_NONE, pos, 0, 0, f)
         if significand == UInt64(1) << 63:
-            return NumberToken(NUM_INT, NUM_ERR_NONE, pos, Int64.MIN, 0, 0.0)
+            return NumberToken(NUM_INT, NUM_ERR_NONE, pos, Int64.min, 0, 0.0)
         return NumberToken(
             NUM_INT, NUM_ERR_NONE, pos, -Int64(significand), 0, 0.0
         )
 
-    if significand > UInt64(Int64.MAX):
+    if significand > UInt64(Int64.max):
         return NumberToken(NUM_UINT, NUM_ERR_NONE, pos, 0, significand, 0.0)
     return NumberToken(NUM_INT, NUM_ERR_NONE, pos, Int64(significand), 0, 0.0)
 
@@ -392,8 +392,8 @@ def parse_int_checked[
         if token.kind == NUM_UINT:
             raise Error("integer out of range for " + String(dtype))
         v = token.int_value
-        if v < Int64(Scalar[dtype].MIN_FINITE) or v > Int64(
-            Scalar[dtype].MAX_FINITE
+        if v < Int64(Scalar[dtype].min_finite) or v > Int64(
+            Scalar[dtype].max_finite
         ):
             raise Error("integer out of range for " + String(dtype))
         return (Scalar[dtype](v), token.end)
@@ -405,6 +405,6 @@ def parse_int_checked[
             if token.int_value < 0:
                 raise Error("negative integer in an unsigned field")
             u = UInt64(token.int_value)
-        if u > UInt64(Scalar[dtype].MAX_FINITE):
+        if u > UInt64(Scalar[dtype].max_finite):
             raise Error("integer out of range for " + String(dtype))
         return (Scalar[dtype](u), token.end)

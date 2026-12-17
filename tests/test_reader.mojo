@@ -168,8 +168,8 @@ def test_integer_fast_path_values() raises:
     assert_equal(_read_i64("999999999999999999"), 999999999999999999)
     assert_equal(_read_i64("-999999999999999999"), -999999999999999999)
     # Nineteen digits and up leave the fast path to the scanner.
-    assert_equal(_read_i64("9223372036854775807"), Int64.MAX)
-    assert_equal(_read_i64("-9223372036854775808"), Int64.MIN)
+    assert_equal(_read_i64("9223372036854775807"), Int64.max)
+    assert_equal(_read_i64("-9223372036854775808"), Int64.min)
     print("  test_integer_fast_path_values passed")
 
 
@@ -209,8 +209,8 @@ def test_integer_fast_path_defers_on_everything_it_cannot_prove() raises:
 
 def test_integer_range_errors_match_the_scanner() raises:
     """Both paths report an out-of-range integer the same way."""
-    assert_equal(_read_i32("2147483647"), Int32.MAX)
-    assert_equal(_read_i32("-2147483648"), Int32.MIN)
+    assert_equal(_read_i32("2147483647"), Int32.max)
+    assert_equal(_read_i32("-2147483648"), Int32.min)
     with assert_raises(contains="out of range"):
         _ = _read_i32("2147483648")
     with assert_raises(contains="out of range"):
@@ -226,7 +226,7 @@ def test_unsigned_fields_reject_negatives() raises:
     with assert_raises(contains="unsigned"):
         _ = r.read_int[DType.uint32]()
     var r2 = JsonReader(String("4294967295").as_bytes())
-    assert_equal(r2.read_int[DType.uint32](), UInt32.MAX)
+    assert_equal(r2.read_int[DType.uint32](), UInt32.max)
     print("  test_unsigned_fields_reject_negatives passed")
 
 

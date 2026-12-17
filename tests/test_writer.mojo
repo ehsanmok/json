@@ -52,7 +52,7 @@ def test_int_boundaries() raises:
         # Past 2^53, where a float-based formatter would lose precision.
         (Int64(9007199254740993), String("9007199254740993")),
         (Int64(9223372036854775807), String("9223372036854775807")),
-        (Int64.MIN, String("-9223372036854775808")),
+        (Int64.min, String("-9223372036854775808")),
     ]
     for c in cases:
         var w = JsonWriter(capacity=32)

@@ -56,7 +56,7 @@ def test_round_trips_over_the_double_range() raises:
     var failures = 0
     var checked = 0
     for _ in range(300000):
-        var bits = random_ui64(0, UInt64.MAX)
+        var bits = random_ui64(0, UInt64.max)
         if (bits >> 52) & 0x7FF == 0x7FF:
             continue
         var value = bitcast[DType.float64](bits)
@@ -170,15 +170,15 @@ def test_non_finite_writes_null() raises:
 
 def test_integer_boundaries() raises:
     var w = JsonWriter(capacity=64)
-    w.write_int(Int64.MIN)
+    w.write_int(Int64.min)
     assert_equal(w^.finish_string(), "-9223372036854775808")
 
     var w2 = JsonWriter(capacity=64)
-    w2.write_int(Int64.MAX)
+    w2.write_int(Int64.max)
     assert_equal(w2^.finish_string(), "9223372036854775807")
 
     var w3 = JsonWriter(capacity=64)
-    w3.write_uint(UInt64.MAX)
+    w3.write_uint(UInt64.max)
     assert_equal(w3^.finish_string(), "18446744073709551615")
 
     var w4 = JsonWriter(capacity=64)

@@ -127,12 +127,12 @@ def test_rfc_1_5_book_last() raises:
 def test_rfc_1_5_book_first_two() raises:
     """`$..book[0,1]` and `$..book[:2]` name the same two books."""
     var doc = _bookstore()
-    var union = jsonpath_query(doc, "$..book[0,1]")
+    var union_res = jsonpath_query(doc, "$..book[0,1]")
     var slice = jsonpath_query(doc, "$..book[:2]")
-    assert_equal(len(union), 2)
+    assert_equal(len(union_res), 2)
     assert_equal(len(slice), 2)
-    assert_equal(union[0]["title"].string_value(), "Sayings of the Century")
-    assert_equal(union[1]["title"].string_value(), "Sword of Honour")
+    assert_equal(union_res[0]["title"].string_value(), "Sayings of the Century")
+    assert_equal(union_res[1]["title"].string_value(), "Sword of Honour")
     assert_equal(slice[1]["title"].string_value(), "Sword of Honour")
 
 

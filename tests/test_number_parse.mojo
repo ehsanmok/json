@@ -167,22 +167,22 @@ def test_accepts_exponent_spellings() raises:
 
 
 def test_int64_boundaries() raises:
-    assert_equal(_int_of("9223372036854775807"), Int64.MAX)
-    assert_equal(_int_of("-9223372036854775808"), Int64.MIN)
+    assert_equal(_int_of("9223372036854775807"), Int64.max)
+    assert_equal(_int_of("-9223372036854775808"), Int64.min)
     assert_equal(_int_of("-0"), 0)
     assert_equal(_int_of("0"), 0)
     print("  test_int64_boundaries passed")
 
 
 def test_above_int64_is_unsigned() raises:
-    """A positive integer past `Int64.MAX` keeps every digit."""
+    """A positive integer past `Int64.max` keeps every digit."""
     var a = _scan("9223372036854775808")
     assert_equal(a[0], NUM_UINT)
     assert_equal(a[3], UInt64(1) << 63)
 
     var b = _scan("18446744073709551615")
     assert_equal(b[0], NUM_UINT)
-    assert_equal(b[3], UInt64.MAX)
+    assert_equal(b[3], UInt64.max)
     print("  test_above_int64_is_unsigned passed")
 
 
@@ -265,7 +265,7 @@ def test_matches_reference_over_the_double_range() raises:
     """
     var mismatches = 0
     for _ in range(200000):
-        var bits = random_ui64(0, UInt64.MAX)
+        var bits = random_ui64(0, UInt64.max)
         if (bits >> 52) & 0x7FF == 0x7FF:
             continue
         var text = String(bitcast[DType.float64](bits))
@@ -316,7 +316,7 @@ def test_written_decimals_read_back() raises:
 
 def test_parse_int_checked_ranges() raises:
     var a = parse_int_checked[DType.int32]("2147483647".as_bytes(), 0, 10)
-    assert_equal(a[0], Int32.MAX)
+    assert_equal(a[0], Int32.max)
 
     var b = parse_int_checked[DType.uint8]("255".as_bytes(), 0, 3)
     assert_equal(b[0], UInt8(255))

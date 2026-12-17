@@ -562,9 +562,10 @@ def _pattern_program(pattern: String) raises -> Regex:
 
     var wrapped = "(" + body + ")"
     if not anchored_start:
-        wrapped = "(\\s|\\S)*" + wrapped
+        var prefixed = "(\\s|\\S)*" + wrapped
+        wrapped = prefixed^
     if not anchored_end:
-        wrapped = wrapped + "(\\s|\\S)*"
+        wrapped += "(\\s|\\S)*"
     return Regex.compile(wrapped)
 
 
@@ -1464,9 +1465,10 @@ struct _Compiler(Movable):
         var fragment = ""
         var hash_at = reference.find("#")
         var base = reference
-        if hash_at >= 0:
-            base = _strip_suffix(reference, reference.byte_length() - hash_at)
-            fragment = _strip_prefix(reference, hash_at + 1)
+        if hash_at:
+            var idx = hash_at.value()
+            base = _strip_suffix(reference, reference.byte_length() - idx)
+            fragment = _strip_prefix(reference, idx + 1)
 
         if base != "":
             if base not in self.ids:

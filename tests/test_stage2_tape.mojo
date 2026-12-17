@@ -411,18 +411,18 @@ def test_wide_integers_survive_the_tape() raises:
     """
     assert_equal(loads("576460752303423488").int_value(), 576460752303423488)
     assert_equal(loads("-576460752303423489").int_value(), -576460752303423489)
-    assert_equal(loads("9223372036854775807").int_value(), Int64.MAX)
-    assert_equal(loads("-9223372036854775808").int_value(), Int64.MIN)
+    assert_equal(loads("9223372036854775807").int_value(), Int64.max)
+    assert_equal(loads("-9223372036854775808").int_value(), Int64.min)
     assert_equal(dumps(loads("576460752303423488")), "576460752303423488")
 
 
 def test_integers_above_int64_stay_exact() raises:
-    """A magnitude past `Int64.MAX` used to wrap to a negative number."""
+    """A magnitude past `Int64.max` used to wrap to a negative number."""
     var wide = loads("18446744073709551615")
     assert_true(wide.is_uint())
     assert_false(wide.is_int())
     assert_true(wide.is_number())
-    assert_equal(wide.uint_value(), UInt64.MAX)
+    assert_equal(wide.uint_value(), UInt64.max)
     assert_equal(dumps(wide), "18446744073709551615")
 
 

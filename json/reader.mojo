@@ -87,18 +87,18 @@ def _narrow[
     """
     comptime if dtype.is_signed():
         if negative:
-            if magnitude > UInt64(Scalar[dtype].MAX_FINITE) + 1:
+            if magnitude > UInt64(Scalar[dtype].max_finite) + 1:
                 raise Error("integer out of range for " + String(dtype))
-            if magnitude == UInt64(Scalar[dtype].MAX_FINITE) + 1:
-                return Scalar[dtype].MIN_FINITE
+            if magnitude == UInt64(Scalar[dtype].max_finite) + 1:
+                return Scalar[dtype].min_finite
             return -Scalar[dtype](magnitude)
-        if magnitude > UInt64(Scalar[dtype].MAX_FINITE):
+        if magnitude > UInt64(Scalar[dtype].max_finite):
             raise Error("integer out of range for " + String(dtype))
         return Scalar[dtype](magnitude)
     else:
         if negative:
             raise Error("negative integer in an unsigned field")
-        if magnitude > UInt64(Scalar[dtype].MAX_FINITE):
+        if magnitude > UInt64(Scalar[dtype].max_finite):
             raise Error("integer out of range for " + String(dtype))
         return Scalar[dtype](magnitude)
 

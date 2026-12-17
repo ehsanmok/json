@@ -147,7 +147,7 @@ struct JsonStr[o: ImmOrigin](Copyable, JsonWriteable):
     var bytes: Span[UInt8, Self.o]
 
     @always_inline
-    def __init__(out self, s: StringSlice[Self.o]):
+    def __init__(out self, s: StringSpan[Self.o]):
         self.bytes = s.as_bytes()
 
     @always_inline
@@ -901,7 +901,7 @@ def _parse_struct_into[
     # and then there is nothing to look for. Without this the walk runs
     # over every field of every struct in the document.
     comptime all_present = (
-        UInt64.MAX if field_count
+        UInt64.max if field_count
         >= 64 else (UInt64(1) << UInt64(field_count)) - 1
     )
     if seen == all_present:

@@ -195,7 +195,7 @@ def test_utf8_agrees_with_the_stdlib_constructor() raises:
         var ours = is_valid_utf8(Span(raw))
         var theirs = True
         try:
-            _ = StringSlice(from_utf8=Span(raw))
+            _ = StringSpan(from_utf8=Span(raw))
         except:
             theirs = False
         if ours != theirs:

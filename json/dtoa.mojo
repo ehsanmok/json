@@ -250,7 +250,7 @@ def _multiply(a: _DiyFp, b: _DiyFp) -> _DiyFp:
     """`a * b`, keeping the top 64 bits and rounding to nearest."""
     var product = UInt128(a.f) * UInt128(b.f)
     var high = UInt64(product >> 64)
-    var low = UInt64(product & UInt128(UInt64.MAX))
+    var low = UInt64(product & UInt128(UInt64.max))
     # Round half up on the discarded half.
     high += low >> 63
     return _DiyFp(high, a.e + b.e + 64)

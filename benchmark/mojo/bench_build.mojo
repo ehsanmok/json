@@ -153,7 +153,8 @@ def _pad(s: String, width: Int, left: Bool) -> String:
     var out = s
     while out.byte_length() < width:
         if left:
-            out = " " + out
+            var next = " " + out
+            out = next^
         else:
             out += " "
     return out^
@@ -167,7 +168,8 @@ def _fmt_us(ns: Float64) -> String:
     var frac = scaled % 1000
     var frac_s = String(frac)
     while frac_s.byte_length() < 3:
-        frac_s = "0" + frac_s
+        var next = "0" + frac_s
+        frac_s = next^
     return String(whole) + "." + frac_s
 
 
