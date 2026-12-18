@@ -49,7 +49,7 @@ Deviations are recorded rather than hidden. The informational rows are cases the
 
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
+channels = ["https://conda.modular.com/max", "conda-forge"]
 preview = ["pixi-build"]
 
 [dependencies]
@@ -71,7 +71,7 @@ The GPU pipeline needs `max-core`, which is governed by the [Modular Community L
 ```toml
 [dependencies]
 json     = { git = "https://github.com/ehsanmok/json.git", tag = "<latest-release>" }
-max-core = ">=26.6.0"   # GPU only, Modular Community License
+max-core = "==26.8"   # GPU only, Modular Community License
 ```
 
 ```mojo
@@ -115,7 +115,7 @@ Supported reflection field types include `Int`, `Int64`, `Bool`, `Float64`, `Flo
 | Platform | Throughput | Pipeline |
 |---|---:|---|
 | AMD MI355X | 13 GB/s | lean (single-shot) |
-| NVIDIA B200 | 6.5 GB/s | lean (single-shot, pinned wall-clock) |
+| NVIDIA B200 | 7.8 GB/s | lean (single-shot, pinned wall-clock) |
 | Apple M3 Pro | 3.1 GB/s | lean Metal (chunked at 64 MB) |
 
 NVIDIA / AMD / Apple all run the same lean pipeline -- a single fused kernel + positions-only stream compaction. The CPU tape adapter consumes only `gpu_result.structural` and walks the byte stream once to apply the in-string escape state machine, so no `pair_pos` array or popcount + hierarchical prefix-sum cascade is needed. GPU is only beneficial for files >100 MB on discrete cards.

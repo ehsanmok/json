@@ -51,7 +51,7 @@ def _bench_file(path_str: String) raises:
             src=raw.as_bytes().unsafe_ptr(),
             count=n,
         )
-        var inp = JSONInput(data^)
+        var inp = JSONInput(data)
 
         var t0 = perf_counter_ns()
         var result = parse_json_gpu(inp^, verbose=(i == 0))

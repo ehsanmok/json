@@ -364,7 +364,7 @@ def test_tape_adapter_roundtrip() raises:
             fake_gpu_result.structural.append(Int32(p))
     fake_gpu_result.file_size = len(bytes)
 
-    var adapter_value = parse_gpu_to_value(json, fake_gpu_result^)
+    var adapter_value = parse_gpu_to_value(json, fake_gpu_result)
     var cpu_value = loads(json)
 
     assert_true(adapter_value.is_object(), "adapter Value should be object")

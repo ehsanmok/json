@@ -10,7 +10,7 @@ pipeline runs on AMD MI355X and Apple Metal):
 | Parser | Throughput | Time | Notes |
 |--------|------------|------|---|
 | cuJSON (CUDA C++) | 3.6 GB/s | 236 ms | baseline |
-| **json GPU (pinned wall-clock)** | **~6.5 GB/s** | **~130 ms** | what `bench-gpu` reports |
+| **json GPU (pinned wall-clock)** | **~7.8 GB/s** | **~108 ms** | what `bench-gpu` reports |
 
 *Based on warmed-up runs (3 + 100). Reproduce with `pixi run -e dev
 bench-gpu benchmark/datasets/twitter_large_record.json`; pass
@@ -61,17 +61,16 @@ TOTAL:                ~236 ms
 Throughput:           3.6 GB/s
 ```
 
-### json GPU Pipeline (~130 ms total, lean)
+### json GPU Pipeline (~108 ms total, lean)
 
 ```
 json pinned breakdown (B200):
 ├─ H2D + alloc:       ~15 ms   (804 MB → GPU, pinned memory + buffer alloc)
-├─ Fused kernel:       ~2 ms   ({}[]:,/{}[]  bitmaps in one launch)
-├─ Stream compact:    ~95 ms   (popcount + block prefix sum + scatter, positions-only)
-└─ D2H + finalize:    ~17 ms   (~4 MB positions → CPU + JSONResult fill)
+├─ Fused kernel:       ~1 ms   ({}[]:,/{}[]  bitmaps in one launch)
+└─ Stream compact + D2H: ~92 ms (popcount + block prefix sum + scatter + positions D2H)
 ────────────────────────────────
-TOTAL:               ~130 ms
-Throughput:           ~6.5 GB/s (pinned wall-clock)
+TOTAL:               ~108 ms
+Throughput:           ~7.8 GB/s (pinned wall-clock)
 ```
 
 There is no GPU-side in-string mask and no CPU bracket-matching
@@ -105,15 +104,16 @@ four rows so you can see where time goes across the pipeline:
 
 ### Why Four Rows?
 
-1. **Pinned wall-clock (~121 ms, 7.0 GB/s):** apples-to-apples with cuJSON
+1. **Pinned wall-clock (~108 ms, ~7.8 GB/s):** apples-to-apples with cuJSON
    (both assume pinned input). This is the headline GPU-parse number.
-2. **Pinned device-only (~100 ms, ~8 GB/s):** drops the host-side
-   bracket-matching and list-build work. Use this to compare against
-   kernel-only timings from other frameworks.
-3. **from host bytes (~280 ms, ~2.9 GB/s):** adds the realistic
-   host→pinned memcpy (~120 ms for 804 MB on DDR5).
-4. **Full `loads[target='gpu'] (from json.gpu)` (~900 ms, ~1.0 GB/s):** adds the
-   CPU-bound `Value` tree construction on top of everything.
+2. **Pinned device-only (~107 ms, ~7.9 GB/s):** timed via
+   `DeviceContext.execution_time` (CUDA events). Use this to compare
+   against kernel-only timings from other frameworks.
+3. **from host bytes (~240 ms, ~3.5 GB/s):** adds the realistic
+   host→pinned memcpy (~130 ms for 804 MB on DDR5).
+4. **Full `loads[target='gpu'] (from json.gpu)` (~4.4 s, ~0.19 GB/s):** adds the
+   CPU-bound tape adapter and `Value` tree construction over 66M
+   structurals on top of everything.
 
 Pass `--debug-timing` to get a per-phase breakdown (H2D, GPU kernels,
 position extraction, bracket matching, total) printed alongside the
@@ -136,7 +136,7 @@ not representative.
 | Platform | Throughput | Pipeline |
 |---|---:|---|
 | AMD MI355X | 13 GB/s | lean (single-shot) |
-| NVIDIA B200 | ~6.5 GB/s | lean (single-shot, pinned wall-clock) |
+| NVIDIA B200 | ~7.8 GB/s | lean (single-shot, pinned wall-clock) |
 | Apple M3 Pro | 3.1 GB/s | lean Metal (chunked at 64 MB) |
 
 All backends run the same lean pipeline: one fused kernel + a
