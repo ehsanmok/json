@@ -9,6 +9,7 @@ preview = ["pixi-build"]
 [package]
 name = "json"
 version = "0.4.3"
+publish = true
 
 [package.build]
 # Lower bound only, deliberately.
