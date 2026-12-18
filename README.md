@@ -47,22 +47,32 @@ Deviations are recorded rather than hidden. The informational rows are cases the
 
 ## Install
 
+Add `json` from [mojo-forge](https://prefix.dev/channels/mojo-forge) to your project's `pixi.toml`:
+
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max", "conda-forge"]
-preview = ["pixi-build"]
+channels = [
+  "https://prefix.dev/mojo-forge",
+  "https://conda.modular.com/max",
+  "https://prefix.dev/conda-forge",
+]
 
 [dependencies]
-json = { git = "https://github.com/ehsanmok/json.git", tag = "<latest-release>" }
+json = ">=0.4.3,<0.5"
 ```
 
 ```bash
 pixi install
 ```
 
-Requires [pixi](https://pixi.sh). Pin to a [released tag](https://github.com/ehsanmok/json/releases) for reproducible builds; track unreleased work via `branch = "main"` (breaking changes possible between tags).
+Requires [pixi](https://pixi.sh). `mojo` and `simdjson` install as transitive dependencies, and the `simdjson` FFI wrapper is prebuilt in the package for `linux-64` and `osx-arm64`. Nothing from Modular's MAX distribution is installed: the CPU path does not use it.
 
-`mojo` and `simdjson` install as transitive dependencies. The simdjson FFI wrapper builds on environment activation, no manual step. Nothing from Modular's MAX distribution is installed: the CPU path does not use it.
+For the latest development version from git (requires `preview = ["pixi-build"]` under `[workspace]`):
+
+```toml
+[dependencies]
+json = { git = "https://github.com/ehsanmok/json.git", branch = "main" }
+```
 
 ### GPU parsing is opt-in
 
@@ -70,7 +80,7 @@ The GPU pipeline needs `max-core`, which is governed by the [Modular Community L
 
 ```toml
 [dependencies]
-json     = { git = "https://github.com/ehsanmok/json.git", tag = "<latest-release>" }
+json     = ">=0.4.3,<0.5"
 max-core = "==26.8"   # GPU only, Modular Community License
 ```
 
