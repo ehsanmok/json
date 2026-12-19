@@ -13,7 +13,12 @@ that line.
 from std.collections import List
 from std.testing import assert_equal, assert_false, assert_raises, assert_true
 
-from json import loads
+from json import (
+    JsonWriter,
+    loads,
+    write_validated_json,
+    write_validated_string_array,
+)
 from json.reader import JsonReader
 from json.reflection import deserialize_json
 
@@ -362,6 +367,125 @@ def test_depth_limit() raises:
     print("  test_depth_limit passed")
 
 
+# ===================================================================
+# Validated zero-allocation compact copying
+# ===================================================================
+
+
+def _compact_string_array(
+    text: String, *, strict_surrogates: Bool = False
+) raises -> String:
+    var w = JsonWriter(capacity=text.byte_length() + 16)
+    write_validated_string_array(
+        w, text.as_bytes(), strict_surrogates=strict_surrogates
+    )
+    return w^.finish_string()
+
+
+def _compact_json(
+    text: String, *, max_depth: Int = 1024, strict_surrogates: Bool = False
+) raises -> String:
+    var w = JsonWriter(capacity=text.byte_length() + 16)
+    write_validated_json(
+        w,
+        text.as_bytes(),
+        max_depth=max_depth,
+        strict_surrogates=strict_surrogates,
+    )
+    return w^.finish_string()
+
+
+def test_write_validated_string_array_valid() raises:
+    assert_equal(_compact_string_array("[]"), "[]")
+    assert_equal(_compact_string_array("  [ \t\r\n ]  "), "[]")
+    assert_equal(_compact_string_array('["a"]'), '["a"]')
+    assert_equal(
+        _compact_string_array(
+            ' [ "alpha" , "be\\"ta" , "café" , "\\uD83D\\uDE00" ] '
+        ),
+        '["alpha","be\\"ta","café","\\uD83D\\uDE00"]',
+    )
+    # Valid surrogate pair also passes with strict_surrogates=True.
+    assert_equal(
+        _compact_string_array(
+            '["\\uD83D\\uDE00", "\\u0041"]', strict_surrogates=True
+        ),
+        '["\\uD83D\\uDE00","\\u0041"]',
+    )
+    # Unpaired surrogate is allowed under default RFC 8259 mode.
+    assert_equal(_compact_string_array('["\\uD800"]'), '["\\uD800"]')
+    print("  test_write_validated_string_array_valid passed")
+
+
+def test_write_validated_string_array_rejects_invalid() raises:
+    for bad in [
+        "",
+        "{}",
+        '"not an array"',
+        "[1]",
+        "[null]",
+        "[true]",
+        "[{}]",
+        "[[]]",
+        '["a",]',
+        '[, "a"]',
+        '["a" "b"]',
+        '["a"] trailing',
+        '["unterminated',
+        '["a\tb"]',
+        '["\\x41"]',
+        '["\\u123"]',
+        '["\\u123g"]',
+    ]:
+        with assert_raises():
+            _ = _compact_string_array(bad)
+
+    # Invalid UTF-8 bytes inside a string element.
+    var bad_utf8 = _raw([0x5B, 0x22, 0xC0, 0x80, 0x22, 0x5D])
+    with assert_raises(contains="UTF-8"):
+        _ = _compact_string_array(bad_utf8)
+
+    # Strict surrogate mode rejects lone high/low surrogates.
+    for lone in [
+        '["\\uD800"]',
+        '["\\uDC00"]',
+        '["\\uD800\\u0041"]',
+        '["\\uD800abc"]',
+    ]:
+        with assert_raises(contains="surrogate"):
+            _ = _compact_string_array(lone, strict_surrogates=True)
+    print("  test_write_validated_string_array_rejects_invalid passed")
+
+
+def test_write_validated_json_compacts_and_validates() raises:
+    assert_equal(
+        _compact_json(
+            '  { "a" : [ 1 , true , false , null , "x\\ny" ] , "b" : -3.5e+2 } '
+        ),
+        '{"a":[1,true,false,null,"x\\ny"],"b":-3.5e+2}',
+    )
+    assert_equal(_compact_json("  42  "), "42")
+    assert_equal(_compact_json("  {}  "), "{}")
+    assert_equal(_compact_json("  []  "), "[]")
+
+    for bad in [
+        "",
+        '{"a":1,}',
+        "[1, 2] extra",
+        '{"a": 01}',
+        '{"a": "bad\tctl"}',
+    ]:
+        with assert_raises():
+            _ = _compact_json(bad)
+
+    with assert_raises(contains="nesting depth"):
+        _ = _compact_json("[[[1]]]", max_depth=2)
+
+    with assert_raises(contains="surrogate"):
+        _ = _compact_json('{"k":"\\uD800"}', strict_surrogates=True)
+    print("  test_write_validated_json_compacts_and_validates passed")
+
+
 def main() raises:
     print("Strings:")
     test_reads_plain_strings()
@@ -389,6 +513,12 @@ def main() raises:
     print("Agreement:")
     test_agrees_with_loads_on_the_conformance_corpus()
     test_depth_limit()
+    print()
+
+    print("Validated copying:")
+    test_write_validated_string_array_valid()
+    test_write_validated_string_array_rejects_invalid()
+    test_write_validated_json_compacts_and_validates()
     print()
 
     print("All reader tests passed!")

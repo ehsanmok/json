@@ -118,6 +118,8 @@ from .reflection import (
     JsonStr,
     JsonSlice,
     RawJson,
+    ValidatedRawJson,
+    ValidatedStringArray,
     JsonSerializable,
     JsonDeserializable,
 )
@@ -145,5 +147,9 @@ from .lazy import LazyValue
 from .streaming import StreamingParser, ArrayStreamingParser
 
 # Byte-level serialization sink.
-from .reader import JsonReader
+from .reader import (
+    JsonReader,
+    write_validated_json,
+    write_validated_string_array,
+)
 from .writer import JsonWriter

@@ -38,7 +38,11 @@ from std.builtin.rebind import downcast
 from std.collections import Optional, List, Dict
 from std.memory import MaybeUninit
 
-from .reader import JsonReader
+from .reader import (
+    JsonReader,
+    write_validated_json,
+    write_validated_string_array,
+)
 from .value import Value, Null
 from .value.value import write_value
 from .writer import JsonWriter
@@ -192,6 +196,78 @@ struct RawJson[o: ImmOrigin](Copyable, JsonWriteable):
     @always_inline
     def write_json(self, mut w: JsonWriter) raises:
         w.write_bytes(self.bytes)
+
+
+struct ValidatedRawJson[o: ImmOrigin, strict_surrogates: Bool = False](
+    Copyable, JsonWriteable
+):
+    """Raw JSON bytes validated (RFC 8259) and compacted into `JsonWriter`.
+
+    Unlike `RawJson`, which emits bytes verbatim without checking them,
+    this validates the input in place with zero heap allocations and
+    strips insignificant whitespace before writing into `w`.
+    """
+
+    var bytes: Span[UInt8, Self.o]
+
+    @always_inline
+    def __init__(out self, bytes: Span[UInt8, Self.o]):
+        self.bytes = bytes
+
+    @always_inline
+    def __init__(out self, s: StringSpan[Self.o]):
+        self.bytes = s.as_bytes()
+
+    @always_inline
+    def __init__(out self, ref[Self.o] s: String):
+        var raw = s.as_bytes()
+        self.bytes = Span[UInt8, Self.o](
+            unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[Self.o](),
+            length=len(raw),
+        )
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        write_validated_json(
+            w, self.bytes, strict_surrogates=Self.strict_surrogates
+        )
+
+
+struct ValidatedStringArray[o: ImmOrigin, strict_surrogates: Bool = False](
+    Copyable, JsonWriteable
+):
+    """Raw JSON string array validated (RFC 8259) and compacted into `JsonWriter`.
+
+    Zero-allocation reflection view for pre-encoded JSON string arrays
+    (for example a database `json`/`jsonb` array column). Rejects
+    non-string elements, malformed escapes, invalid UTF-8, trailing
+    commas, trailing data, and (when `strict_surrogates=True`) unpaired
+    UTF-16 surrogate escapes.
+    """
+
+    var bytes: Span[UInt8, Self.o]
+
+    @always_inline
+    def __init__(out self, bytes: Span[UInt8, Self.o]):
+        self.bytes = bytes
+
+    @always_inline
+    def __init__(out self, s: StringSpan[Self.o]):
+        self.bytes = s.as_bytes()
+
+    @always_inline
+    def __init__(out self, ref[Self.o] s: String):
+        var raw = s.as_bytes()
+        self.bytes = Span[UInt8, Self.o](
+            unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[Self.o](),
+            length=len(raw),
+        )
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        write_validated_string_array(
+            w, self.bytes, strict_surrogates=Self.strict_surrogates
+        )
 
 
 __extension String(_JsonEmit):

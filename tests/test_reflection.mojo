@@ -14,6 +14,8 @@ from json.reflection import (
     JsonStr,
     JsonSlice,
     RawJson,
+    ValidatedRawJson,
+    ValidatedStringArray,
     JsonSerializable,
     JsonDeserializable,
 )
@@ -1005,6 +1007,37 @@ def test_zero_copy_views_and_writeable() raises:
     print("  test_zero_copy_views_and_writeable passed")
 
 
+@fieldwise_init
+struct _ValidatedRecord[o1: ImmOrigin, o2: ImmOrigin](Copyable):
+    var id: Int
+    var tags: ValidatedStringArray[Self.o1, strict_surrogates=True]
+    var extra: ValidatedRawJson[Self.o2]
+
+
+def test_validated_raw_views() raises:
+    var tags = String(' [ "fast" , "zero-copy" ] ')
+    var extra = String(' { "k" : [ 1 , 2 ] } ')
+    var rec = _ValidatedRecord(
+        7,
+        ValidatedStringArray[strict_surrogates=True](tags),
+        ValidatedRawJson(extra),
+    )
+    assert_equal(
+        serialize_json(rec),
+        '{"id":7,"tags":["fast","zero-copy"],"extra":{"k":[1,2]}}',
+    )
+
+    var bad_tags = String('["\\uD800"]')
+    var bad_rec = _ValidatedRecord(
+        7,
+        ValidatedStringArray[strict_surrogates=True](bad_tags),
+        ValidatedRawJson(extra),
+    )
+    with assert_raises(contains="surrogate"):
+        _ = serialize_json(bad_rec)
+    print("  test_validated_raw_views passed")
+
+
 def main() raises:
     print("Running reflection-based serde tests...")
     print()
@@ -1085,6 +1118,7 @@ def main() raises:
     test_serialize_list_of_float64()
     test_round_trip_list_of_float64()
     test_zero_copy_views_and_writeable()
+    test_validated_raw_views()
     print()
 
     print("All reflection serde tests passed!")

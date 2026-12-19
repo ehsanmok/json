@@ -34,6 +34,7 @@ from .cpu.number_parse import (
 )
 from .cpu.validate import (
     ESC_BAD_CHAR,
+    ESC_LONE_SURROGATE,
     ESC_OK,
     ESC_TRAILING_BACKSLASH,
     STR_CONTROL,
@@ -48,6 +49,7 @@ from .cpu.validate import (
 )
 from .errors import parse_error
 from .unicode import unescape_json_string_span
+from .writer import JsonWriter
 
 comptime _QUOTE = UInt8(0x22)
 comptime _BACKSLASH = UInt8(0x5C)
@@ -123,6 +125,7 @@ struct JsonReader[origin: ImmOrigin](Movable):
     var pos: Int
     var depth: Int
     var max_depth: Int
+    var strict_surrogates: Bool
     var scratch: List[UInt8]
     """Reused buffer for keys and strings that contain escapes."""
 
@@ -131,11 +134,13 @@ struct JsonReader[origin: ImmOrigin](Movable):
         data: Span[UInt8, Self.origin],
         *,
         max_depth: Int = DEFAULT_MAX_DEPTH,
+        strict_surrogates: Bool = False,
     ):
         self.data = data
         self.pos = 0
         self.depth = 0
         self.max_depth = max_depth
+        self.strict_surrogates = strict_surrogates
         self.scratch = List[UInt8]()
         # RFC 8259 section 8.1 allows a reader to ignore a byte order
         # mark, and enough producers emit one that refusing is not
@@ -364,14 +369,30 @@ struct JsonReader[origin: ImmOrigin](Movable):
                 )
         if flags & STR_ESCAPE != 0:
             var err_pos = start
-            var code = validate_escapes(self.data, start, end, False, err_pos)
+            var code = validate_escapes(
+                self.data, start, end, self.strict_surrogates, err_pos
+            )
             if code == ESC_TRAILING_BACKSLASH:
                 raise self.error_at("trailing backslash in string", err_pos)
             if code == ESC_BAD_CHAR:
                 raise self.error_at("invalid escape", err_pos)
+            if code == ESC_LONE_SURROGATE:
+                raise self.error_at("unpaired surrogate escape", err_pos)
             if code != ESC_OK:
                 raise self.error_at("invalid \\u escape", err_pos)
         return (start, end, flags)
+
+    @always_inline
+    def read_raw_string_span(mut self) raises -> Span[UInt8, Self.origin]:
+        """Validate one JSON string literal and return its raw quoted bytes.
+
+        Zero-allocation: returns a slice into `self.data` spanning the
+        opening and closing quotes, after verifying control bytes, UTF-8,
+        and escapes (including surrogate pairing when `strict_surrogates`
+        is set).
+        """
+        var bounds = self._string_bounds()
+        return self.data[bounds[0] - 1 : bounds[1] + 1]
 
     def read_string(mut self) raises -> String:
         var bounds = self._string_bounds()
@@ -584,3 +605,116 @@ struct JsonReader[origin: ImmOrigin](Movable):
                 raise self.error_at("invalid number", token.end)
             self.pos = token.end
         return (start, self.pos)
+
+    # --- zero-allocation validated compact copying -------------------
+
+    def write_string_array_into(mut self, mut w: JsonWriter) raises:
+        """Validate an RFC 8259 JSON string array and write compact JSON into `w`.
+
+        Zero heap allocations: every element is validated in place via
+        the SIMD string scanner (control characters, UTF-8, escapes, and
+        surrogate pairing when `strict_surrogates` is enabled) and copied
+        verbatim as a raw quoted span into `w`. Rejects non-string
+        elements, trailing commas, and trailing content after `]`.
+        """
+        self.expect_array_begin()
+        w.write_byte(UInt8(ord("[")))
+        var first = True
+        while self.next_element(first):
+            if not first:
+                w.write_byte(UInt8(ord(",")))
+            first = False
+            w.write_bytes(self.read_raw_string_span())
+        w.write_byte(UInt8(ord("]")))
+        self.expect_end()
+
+    def write_compact_into(mut self, mut w: JsonWriter) raises:
+        """Validate one RFC 8259 JSON document and write compact JSON into `w`.
+
+        Zero heap allocations: validates structure, nesting depth,
+        numbers, UTF-8, and escapes while stripping insignificant
+        whitespace and copying validated tokens straight into `w`.
+        """
+        self._write_compact_value(w)
+        self.expect_end()
+
+    def _write_compact_value(mut self, mut w: JsonWriter) raises:
+        var c = self.peek()
+        if c == UInt8(ord("{")):
+            self.expect_object_begin()
+            w.write_byte(UInt8(ord("{")))
+            var first = True
+            while self.next_member(first):
+                if not first:
+                    w.write_byte(UInt8(ord(",")))
+                first = False
+                var key = self.read_key()
+                w.write_bytes(self.data[key.start - 1 : key.end + 1])
+                w.write_byte(UInt8(ord(":")))
+                self._write_compact_value(w)
+            w.write_byte(UInt8(ord("}")))
+        elif c == UInt8(ord("[")):
+            self.expect_array_begin()
+            w.write_byte(UInt8(ord("[")))
+            var first = True
+            while self.next_element(first):
+                if not first:
+                    w.write_byte(UInt8(ord(",")))
+                first = False
+                self._write_compact_value(w)
+            w.write_byte(UInt8(ord("]")))
+        elif c == _QUOTE:
+            w.write_bytes(self.read_raw_string_span())
+        elif c == UInt8(ord("t")):
+            self._expect_literal("true")
+            w.write_comptime_bytes["true"]()
+        elif c == UInt8(ord("f")):
+            self._expect_literal("false")
+            w.write_comptime_bytes["false"]()
+        elif c == UInt8(ord("n")):
+            self._expect_literal("null")
+            w.write_comptime_bytes["null"]()
+        else:
+            var start = self.pos
+            var token = scan_number(self.data, start, len(self.data))
+            if token.kind == NUM_INVALID:
+                if token.err == NUM_ERR_LEADING_ZERO:
+                    raise self.error_at("leading zeros in number", token.end)
+                raise self.error_at("invalid number", token.end)
+            w.write_bytes(self.data[start : token.end])
+            self.pos = token.end
+
+
+def write_validated_string_array(
+    mut w: JsonWriter,
+    data: Span[UInt8, _],
+    *,
+    strict_surrogates: Bool = False,
+) raises:
+    """Validate an RFC 8259 JSON string array and write compact JSON into `w`.
+
+    Zero-allocation fast path for splicing pre-encoded JSON string arrays
+    (such as database `json`/`jsonb` tag columns) directly into a
+    `JsonWriter` without building a `List[String]` or `Document` tape.
+    """
+    var reader = JsonReader(data, strict_surrogates=strict_surrogates)
+    reader.write_string_array_into(w)
+
+
+def write_validated_json(
+    mut w: JsonWriter,
+    data: Span[UInt8, _],
+    *,
+    max_depth: Int = DEFAULT_MAX_DEPTH,
+    strict_surrogates: Bool = False,
+) raises:
+    """Validate an RFC 8259 JSON document and write compact JSON into `w`.
+
+    Zero-allocation fast path for validating and compacting pre-encoded
+    JSON bytes directly into a `JsonWriter` without building a `Document`
+    tape.
+    """
+    var reader = JsonReader(
+        data, max_depth=max_depth, strict_surrogates=strict_surrogates
+    )
+    reader.write_compact_into(w)
