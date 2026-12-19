@@ -51,13 +51,16 @@
 # `inf` is not JSON, so accepting it produces a document that cannot be
 # serialized back.
 
+from std.bit import count_leading_zeros
 from std.collections.string._parsing_numbers.parsing_floats import (
     can_use_clinger_fast_path,
     clinger_fast_path,
 )
 from std.ffi import external_call
-from std.memory import unsafe_memcpy
+from std.memory import bitcast, unsafe_memcpy
 from std.utils.numerics import isinf
+
+from .pow5_table import POW5_MAX_EXP, POW5_MIN_EXP, pow5_128
 
 comptime _STRTOD_BUFFER = 64
 """Stack bytes for the `strtod` copy; longer tokens allocate."""
@@ -139,6 +142,70 @@ def _strtod(bytes: Span[UInt8, _], start: Int, end: Int) -> Float64:
     return external_call["strtod", Float64](text.unsafe_ptr(), Int(0))
 
 
+@always_inline
+def _eisel_lemire(
+    negative: Bool, significand: UInt64, exponent: Int64
+) -> Tuple[Float64, Bool]:
+    """Exact 0-ULP Eisel-Lemire conversion of `significand * 10**exponent`.
+
+    Returns `(value, True)` when exact rounding is proven, or `(0.0, False)`
+    for the rare ~0.1% ambiguous halfway/subnormal cases so the caller defers
+    to `strtod`.
+    """
+    if significand == 0:
+        return (-0.0 if negative else 0.0, True)
+    var q = Int(exponent)
+    if q < POW5_MIN_EXP or q > POW5_MAX_EXP:
+        return (0.0, False)
+
+    var lz = Int(count_leading_zeros(significand))
+    var w = significand << UInt64(lz)
+    var p5 = pow5_128(q)
+    var hi = p5[0]
+    var lo = p5[1]
+
+    var prod = UInt128(w) * UInt128(hi)
+    var u_hi = UInt64(prod >> 64)
+    var u_lo = UInt64(prod & UInt128(UInt64.max))
+
+    if (u_hi & 0x1FF) == 0x1FF:
+        var prod2 = UInt128(w) * UInt128(lo)
+        var add = UInt64(prod2 >> 64)
+        var new_lo = u_lo + add
+        if new_lo < u_lo:
+            u_hi += 1
+            if u_hi == 0:
+                return (0.0, False)
+        u_lo = new_lo
+        if (u_hi & 0x1FF) == 0x1FF and u_lo == UInt64.max:
+            return (0.0, False)
+
+    var upper_bit = Int(u_hi >> 63)
+    var shift = upper_bit + 9
+    var mant = u_hi >> UInt64(shift)
+
+    # Guard exact halfway ties so we never deviate by even 1 ULP.
+    if (mant & 1) == 1 and (u_hi & ((UInt64(1) << UInt64(shift)) - 1)) == 0:
+        return (0.0, False)
+
+    var exp2 = ((q * 217706) >> 16) + 63 - lz + upper_bit + 1023
+    if exp2 <= 0 or exp2 >= 2047:
+        return (0.0, False)
+
+    mant = (mant + 1) >> 1
+    if mant >= (UInt64(1) << 53):
+        mant >>= 1
+        exp2 += 1
+        if exp2 >= 2047:
+            return (0.0, False)
+
+    var sign_bit = UInt64(1) << 63 if negative else UInt64(0)
+    var bits = (
+        sign_bit | (UInt64(exp2) << 52) | (mant & ((UInt64(1) << 52) - 1))
+    )
+    return (bitcast[DType.float64](bits), True)
+
+
 def _to_float(
     negative: Bool,
     significand: UInt64,
@@ -154,6 +221,12 @@ def _to_float(
         value = clinger_fast_path(significand, exponent)
         if negative:
             value = -value
+    elif not truncated:
+        var el = _eisel_lemire(negative, significand, exponent)
+        if el[1]:
+            value = el[0]
+        else:
+            value = _strtod(bytes, start, end)
     else:
         # `strtod` reads the sign off the token itself.
         value = _strtod(bytes, start, end)

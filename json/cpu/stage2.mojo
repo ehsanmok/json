@@ -955,6 +955,7 @@ def _emit_string(
     return pack_tape_entry(TAPE_TAG_STRING_OWNED, UInt64(pool_idx))
 
 
+@always_inline
 def _emit_number(
     mut doc: Document,
     mut value_end: Int,
@@ -963,17 +964,53 @@ def _emit_number(
 ) raises -> UInt64:
     """Parse one JSON number, enforcing the grammar of section 6.
 
-    The scan used to consume any run of `[0-9.eE+-]` and evaluate
-    whatever that run happened to be, so `-` parsed as 0, `1+2` as 52,
-    and `2.e3`, `0.e1`, `0.1.2` and `1eE2` were all accepted. It also
-    truncated integers into the 60-bit inline payload and wrapped
-    anything past 2**63, both silently.
-
-    `scan_number` decides all of that in one place, shared with the
-    typed reader, and reports which rule an invalid token broke so the
-    message can say.
+    Fast path handles the common case (0 or a 1-17 digit signed integer
+    fitting in the 60-bit inline tape slot) without constructing a
+    `NumberToken` or calling `scan_number`. Everything else -- floats,
+    wide integers, leading zeros, malformed tokens -- falls through to
+    `scan_number`, which stays the single authority on grammar and errors.
     """
     var bytes = doc.input.as_bytes()
+    var ptr = bytes.unsafe_ptr()
+    var p = start
+    var negative = ptr[unsafe_offset=p] == UInt8(ord("-"))
+    var dstart = p + Int(negative)
+    if dstart < n:
+        var lead = ptr[unsafe_offset=dstart]
+        if lead == UInt8(ord("0")) and not negative:
+            var i = dstart + 1
+            var after = ptr[unsafe_offset=i] if i < n else UInt8(0)
+            if not (
+                (after >= UInt8(ord("0")) and after <= UInt8(ord("9")))
+                or after == UInt8(ord("."))
+                or after == UInt8(ord("e"))
+                or after == UInt8(ord("E"))
+            ):
+                value_end = i
+                return pack_tape_entry(TAPE_TAG_INT, 0)
+        elif lead > UInt8(ord("0")) and lead <= UInt8(ord("9")):
+            var acc = UInt64(lead) - UInt64(ord("0"))
+            var i = dstart + 1
+            var stop = min(n, dstart + 17)
+            while i < stop:
+                var c = ptr[unsafe_offset=i]
+                if c < UInt8(ord("0")) or c > UInt8(ord("9")):
+                    break
+                acc = acc * 10 + UInt64(c) - UInt64(ord("0"))
+                i += 1
+            var after = ptr[unsafe_offset=i] if i < n else UInt8(0)
+            if not (
+                (after >= UInt8(ord("0")) and after <= UInt8(ord("9")))
+                or after == UInt8(ord("."))
+                or after == UInt8(ord("e"))
+                or after == UInt8(ord("E"))
+            ):
+                value_end = i
+                var signed = -Int64(acc) if negative else Int64(acc)
+                return pack_tape_entry(
+                    TAPE_TAG_INT, UInt64(signed) & _INLINE_PAYLOAD_MASK
+                )
+
     var token = scan_number(bytes, start, n)
 
     if token.kind == NUM_INVALID:

@@ -27,14 +27,15 @@
 # `docs/performance.md` measures at ~20-37% on these workloads and which
 # a consumer running plain `mojo run` cannot switch off.
 
-from std.bit import count_trailing_zeros
+from std.bit import count_leading_zeros, count_trailing_zeros
+from std.builtin.globals import global_constant
 from std.collections import List
 from std.memory import bitcast, unsafe_memcpy
 from std.memory.unsafe import pack_bits
 from std.sys.info import simd_width_of
 from std.utils.numerics import isfinite
 
-from .dtoa import shortest_digits
+from .dtoa import shortest_digits, to_decimal
 
 
 comptime _SCAN_W = simd_width_of[DType.uint8]()
@@ -90,35 +91,181 @@ def _make_digit_pairs(out s: Array[SIMD[DType.uint8, 2], 100]):
         )
 
 
+comptime _POW10_THRESHOLDS = _make_pow10_thresholds()
+
+
+def _make_pow10_thresholds(out t: Array[UInt64, 21]):
+    t = Array[UInt64, 21](uninitialized=True)
+    var p: UInt64 = 1
+    for i in range(20):
+        t[i] = p
+        p *= 10
+    t[20] = UInt64.max
+
+
 @always_inline
 def _int_digits(v: UInt64) -> Int:
-    """Decimal digit count. Unrolled compare ladder, no division."""
-    if v < 10:
-        return 1
-    if v < 100:
-        return 2
-    if v < 1_000:
-        return 3
-    if v < 10_000:
-        return 4
-    if v < 100_000:
-        return 5
-    if v < 1_000_000:
-        return 6
-    if v < 10_000_000:
-        return 7
-    if v < 100_000_000:
-        return 8
-    if v < 1_000_000_000:
-        return 9
-    if v < 10_000_000_000:
-        return 10
-    var n = 10
-    var x = v
-    while x >= 10_000_000_000:
-        x //= 10
-        n += 1
-    return n
+    """Branchless O(1) decimal digit count via `clz` + static `.rodata` table.
+    """
+    var approx = ((64 - Int(count_leading_zeros(v | 1))) * 1233) >> 12
+    ref tbl = global_constant[_POW10_THRESHOLDS]()
+    return approx + 1 - Int(v < tbl[approx])
+
+
+@always_inline
+def _write_4_digits[o: MutOrigin](dst: Pointer[UInt8, o], v: UInt32):
+    """Write exactly 4 zero-padded decimal digits of `v` (< 10000)."""
+    var hi = Int(v // 100)
+    var lo = Int(v - UInt32(hi) * 100)
+    dst.unsafe_store[width=2, alignment=1](0, _digit_pair(hi))
+    dst.unsafe_store[width=2, alignment=1](2, _digit_pair(lo))
+
+
+@always_inline
+def _write_8_digits[o: MutOrigin](dst: Pointer[UInt8, o], v: UInt32):
+    """Write exactly 8 zero-padded decimal digits of `v` (< 10^8)."""
+    var hi4 = v // 10_000
+    var lo4 = v - hi4 * 10_000
+    _write_4_digits(dst, hi4)
+    _write_4_digits(dst.unsafe_offset(4), lo4)
+
+
+@always_inline
+def _write_uint_at[
+    o: MutOrigin
+](dst: Pointer[UInt8, o], var x: UInt64, count: Int):
+    """Write `count` decimal digits of `x` into `dst[0 ..< count]` in 32-bit chunks.
+    """
+    if count <= 8:
+        var v = UInt32(x)
+        var write = count
+        while write >= 2:
+            var q = v // 100
+            var r = Int(v - q * 100)
+            v = q
+            write -= 2
+            dst.unsafe_store[width=2, alignment=1](write, _digit_pair(r))
+        if write == 1:
+            dst[] = UInt8(0x30 + Int(v))
+        return
+    if count <= 16:
+        var hi = x // 100_000_000
+        var lo = UInt32(x - hi * 100_000_000)
+        _write_8_digits(dst.unsafe_offset(count - 8), lo)
+        var v = UInt32(hi)
+        var write = count - 8
+        while write >= 2:
+            var q = v // 100
+            var r = Int(v - q * 100)
+            v = q
+            write -= 2
+            dst.unsafe_store[width=2, alignment=1](write, _digit_pair(r))
+        if write == 1:
+            dst[] = UInt8(0x30 + Int(v))
+        return
+    var hi9 = x // 100_000_000
+    var lo8 = UInt32(x - hi9 * 100_000_000)
+    _write_8_digits(dst.unsafe_offset(count - 8), lo8)
+    var hi1 = hi9 // 100_000_000
+    var mid8 = UInt32(hi9 - hi1 * 100_000_000)
+    _write_8_digits(dst.unsafe_offset(count - 16), mid8)
+    var v = UInt32(hi1)
+    var write = count - 16
+    while write >= 2:
+        var q = v // 100
+        var r = Int(v - q * 100)
+        v = q
+        write -= 2
+        dst.unsafe_store[width=2, alignment=1](write, _digit_pair(r))
+    if write == 1:
+        dst[] = UInt8(0x30 + Int(v))
+
+
+def _format_finite_float[
+    o: MutOrigin
+](base: Pointer[UInt8, o], v: Float64) -> Int:
+    """Format finite `v` into `base[0..39]`, returning bytes written.
+
+    Kept as a free function taking only `(dst, v)` so callers never spill
+    the 104-byte `JsonWriter` state across the call boundary.
+    """
+    var bits = bitcast[DType.uint64](v)
+    var off = 0
+    if (bits >> 63) != 0:
+        base[] = UInt8(0x2D)
+        off = 1
+    var magnitude = bitcast[DType.float64](bits & (UInt64.max >> 1))
+    var dst = base.unsafe_offset(off)
+
+    if magnitude == 0.0:
+        dst[] = UInt8(0x30)
+        dst.unsafe_offset(1)[] = UInt8(0x2E)
+        dst.unsafe_offset(2)[] = UInt8(0x30)
+        return off + 3
+
+    var dec = to_decimal(magnitude)
+    var sig = dec[0]
+    var exponent = dec[1]
+    var count = _int_digits(sig)
+    var leading = exponent + count - 1
+
+    if leading < -4 or leading > 15:
+        _write_uint_at(dst, sig, count)
+        var p: Int
+        if count > 1:
+            var tail = dst.unsafe_load[width=16, alignment=1](1)
+            dst.unsafe_store[width=16, alignment=1](2, tail)
+            dst.unsafe_offset(1)[] = UInt8(0x2E)
+            p = count + 1
+        else:
+            p = 1
+        var edst = dst.unsafe_offset(p)
+        edst[] = UInt8(0x65)
+        var eabs = leading
+        if eabs < 0:
+            edst.unsafe_offset(1)[] = UInt8(0x2D)
+            eabs = -eabs
+        else:
+            edst.unsafe_offset(1)[] = UInt8(0x2B)
+        if eabs < 100:
+            edst.unsafe_store[width=2, alignment=1](2, _digit_pair(eabs))
+            return off + p + 4
+        var hundreds = eabs // 100
+        edst.unsafe_offset(2)[] = UInt8(0x30 + hundreds)
+        edst.unsafe_store[width=2, alignment=1](
+            3, _digit_pair(eabs - hundreds * 100)
+        )
+        return off + p + 5
+
+    if exponent >= 0:
+        _write_uint_at(dst, sig, count)
+        if exponent > 0:
+            dst.unsafe_store[width=16, alignment=1](
+                count, SIMD[DType.uint8, 16](0x30)
+            )
+        var p = count + exponent
+        dst.unsafe_offset(p)[] = UInt8(0x2E)
+        dst.unsafe_offset(p + 1)[] = UInt8(0x30)
+        return off + p + 2
+
+    var integer_digits = count + exponent
+    if integer_digits <= 0:
+        dst[] = UInt8(0x30)
+        dst.unsafe_offset(1)[] = UInt8(0x2E)
+        var zeros = -integer_digits
+        if zeros > 0:
+            dst.unsafe_store[width=4, alignment=1](
+                2, SIMD[DType.uint8, 4](0x30)
+            )
+        var p = 2 + zeros
+        _write_uint_at(dst.unsafe_offset(p), sig, count)
+        return off + p + count
+
+    _write_uint_at(dst, sig, count)
+    var tail = dst.unsafe_load[width=16, alignment=1](integer_digits)
+    dst.unsafe_store[width=16, alignment=1](integer_digits + 1, tail)
+    dst.unsafe_offset(integer_digits)[] = UInt8(0x2E)
+    return off + count + 1
 
 
 def needs_escape(b: Span[UInt8, _]) -> Bool:
@@ -363,35 +510,54 @@ struct JsonWriter(Movable):
                 dst.unsafe_store[width=2, alignment=1](2, _digit_pair(lo))
                 self.pos += 4
             return
+        if mag < 100_000_000:
+            self.ensure(9)
+            if negative:
+                self._put(UInt8(0x2D))
+            var v = Int(mag)
+            var dst = self.buf.unsafe_ptr().unsafe_offset(self.pos)
+            var hi4 = v // 10_000
+            var lo4 = v - hi4 * 10_000
+            var c = lo4 // 100
+            var d = lo4 - c * 100
+            var off: Int
+            if hi4 < 10:
+                dst[] = UInt8(0x30 + hi4)
+                off = 1
+            elif hi4 < 100:
+                dst.unsafe_store[width=2, alignment=1](0, _digit_pair(hi4))
+                off = 2
+            elif hi4 < 1_000:
+                var a = hi4 // 100
+                var b = hi4 - a * 100
+                dst[] = UInt8(0x30 + a)
+                dst.unsafe_store[width=2, alignment=1](1, _digit_pair(b))
+                off = 3
+            else:
+                var a = hi4 // 100
+                var b = hi4 - a * 100
+                dst.unsafe_store[width=2, alignment=1](0, _digit_pair(a))
+                dst.unsafe_store[width=2, alignment=1](2, _digit_pair(b))
+                off = 4
+            dst.unsafe_store[width=2, alignment=1](off, _digit_pair(c))
+            dst.unsafe_store[width=2, alignment=1](off + 2, _digit_pair(d))
+            self.pos += off + 4
+            return
         var digits = _int_digits(mag)
         self.ensure(digits + 1)
         if negative:
             self._put(UInt8(0x2D))
-        var start = self.pos
-        var write = start + digits
-        var x = mag
-        var base = self.buf.unsafe_ptr()
-        while x >= 100:
-            var r = Int(x % 100)
-            x //= 100
-            write -= 2
-            base.unsafe_store[width=2, alignment=1](write, _digit_pair(r))
-        if x >= 10:
-            write -= 2
-            base.unsafe_store[width=2, alignment=1](write, _digit_pair(Int(x)))
-        else:
-            write -= 1
-            base.unsafe_offset(write)[] = UInt8(0x30 + Int(x))
-        self.pos = start + digits
+        var dst = self.buf.unsafe_ptr().unsafe_offset(self.pos)
+        _write_uint_at(dst, mag, digits)
+        self.pos += digits
 
+    @always_inline
     def write_float(mut self, v: Float64):
         """A float as the shortest decimal that reads back as itself.
 
-        Digits come from `json.dtoa`, not from `String(Float64)`: the
-        stdlib formatter does not always produce a representation that
-        round-trips, and a serializer that writes a number nothing can
-        read back as the value given to it has lost the one property
-        it exists to keep.
+        Digits come from `json.dtoa` (Schubfach), written two digits at a
+        time directly into `self.buf` with zero stack table copies or
+        intermediate digit buffers.
 
         Layout follows the convention this library already emitted --
         fixed notation while the leading digit sits between 1e-5 and
@@ -399,91 +565,17 @@ struct JsonWriter(Movable):
         least two digits. Integer-valued floats keep a trailing `.0`
         so that a value written as a float reads back as one.
 
-        A non-finite value writes `null`. JSON has no spelling for
-        infinity or NaN, so the alternatives are an invalid document
-        or a refusal; refusing needs a policy the caller sets, which
-        `SerializerConfig` grows separately.
+        A non-finite value writes `null`.
         """
         if not isfinite(v):
             self.write_null()
             return
-
-        self.ensure(32)
-        var bits = bitcast[DType.uint64](v)
-        if (bits >> 63) != 0:
-            self._put(UInt8(0x2D))
-        var magnitude = bitcast[DType.float64](bits & (UInt64.max >> 1))
-
-        if magnitude == 0.0:
-            self._put(UInt8(0x30))
-            self._put(UInt8(0x2E))
-            self._put(UInt8(0x30))
-            return
-
-        var digits = Array[UInt8, 24](uninitialized=True)
-        var generated = shortest_digits(magnitude, digits)
-        var count = generated[0]
-        var exponent = generated[1]
-        # Decimal exponent of the leading digit.
-        var leading = exponent + count - 1
-
-        if leading < -4 or leading > 15:
-            self._write_scientific(digits, count, leading)
-        elif exponent >= 0:
-            # An integer: digits, then the zeros the exponent implies.
-            for i in range(count):
-                self._put(digits[i])
-            for _ in range(exponent):
-                self._put(UInt8(0x30))
-            self._put(UInt8(0x2E))
-            self._put(UInt8(0x30))
-        else:
-            var integer_digits = count + exponent
-            if integer_digits <= 0:
-                self._put(UInt8(0x30))
-                self._put(UInt8(0x2E))
-                for _ in range(-integer_digits):
-                    self._put(UInt8(0x30))
-                for i in range(count):
-                    self._put(digits[i])
-            else:
-                for i in range(integer_digits):
-                    self._put(digits[i])
-                self._put(UInt8(0x2E))
-                for i in range(integer_digits, count):
-                    self._put(digits[i])
-
-    def _write_scientific(
-        mut self, digits: Array[UInt8, 24], count: Int, leading: Int
-    ):
-        """`d.ddde±NN`, with at least two exponent digits."""
-        self._put(digits[0])
-        if count > 1:
-            self._put(UInt8(0x2E))
-            for i in range(1, count):
-                self._put(digits[i])
-        self._put(UInt8(0x65))
-        var exponent = leading
-        if exponent < 0:
-            self._put(UInt8(0x2D))
-            exponent = -exponent
-        else:
-            self._put(UInt8(0x2B))
-        if exponent < 10:
-            self._put(UInt8(0x30))
-            self._put(UInt8(0x30 + exponent))
-        elif exponent < 100:
-            var pairs = materialize[_DIGIT_PAIRS_ARRAY]()
-            var pair = pairs[exponent]
-            self._put(pair[0])
-            self._put(pair[1])
-        else:
-            var hundreds = exponent // 100
-            self._put(UInt8(0x30 + hundreds))
-            var pairs = materialize[_DIGIT_PAIRS_ARRAY]()
-            var pair = pairs[exponent % 100]
-            self._put(pair[0])
-            self._put(pair[1])
+        # 40 bytes covers sign + up to 17 digits + '.' + 16-byte SIMD shift
+        # headroom or scientific exponent, so the formatter writes unchecked.
+        self.ensure(40)
+        self.pos += _format_finite_float(
+            self.buf.unsafe_ptr().unsafe_offset(self.pos), v
+        )
 
     @always_inline
     def write_string[

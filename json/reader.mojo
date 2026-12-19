@@ -519,13 +519,13 @@ struct JsonReader[origin: ImmOrigin](Movable):
         forty-eight byte token that the range check then unpacks.
 
         The path below commits only when it has itself established the
-        whole token: an optional minus, a leading digit in 1-9 so that
-        anything starting `0` defers, at most eighteen digits so the
-        accumulator cannot overflow, and a terminator that cannot
-        continue a number. Everything else -- `0`, `-0`, a fraction, an
-        exponent, a leading zero, nineteen digits or more -- falls
-        through to the scanner, which stays the only authority on the
-        grammar, the messages and the offsets they carry.
+        whole token: an optional minus, either `0` or a leading digit
+        in 1-9 with at most eighteen digits so the accumulator cannot
+        overflow, and a terminator that cannot continue a number.
+        Everything else -- `-0`, a fraction, an exponent, a leading
+        zero, nineteen digits or more -- falls through to the scanner,
+        which stays the only authority on the grammar, the messages and
+        the offsets they carry.
         """
         self.skip_ws()
         var n = len(self.data)
@@ -535,7 +535,18 @@ struct JsonReader[origin: ImmOrigin](Movable):
         var start = p + Int(negative)
         if start < n:
             var lead = ptr[unsafe_offset=start]
-            if lead > UInt8(ord("0")) and lead <= UInt8(ord("9")):
+            if lead == UInt8(ord("0")) and not negative:
+                var i = start + 1
+                var after = ptr[unsafe_offset=i] if i < n else UInt8(0)
+                if not (
+                    (after >= UInt8(ord("0")) and after <= UInt8(ord("9")))
+                    or after == UInt8(ord("."))
+                    or after == UInt8(ord("e"))
+                    or after == UInt8(ord("E"))
+                ):
+                    self.pos = i
+                    return Scalar[dtype](0)
+            elif lead > UInt8(ord("0")) and lead <= UInt8(ord("9")):
                 var acc = UInt64(lead) - UInt64(ord("0"))
                 var i = start + 1
                 while i < n and i - start < 18:

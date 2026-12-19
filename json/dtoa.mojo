@@ -1,502 +1,1408 @@
-# Shortest round-trip decimal conversion for `Float64` (Grisu2).
+# Shortest round-trip decimal conversion for `Float64` (Schubfach).
 #
-# Why not the stdlib. `String(Float64)` does not always produce a
-# representation that reads back as the value it was given: the double
-# `0x43903c0e61516cab` formats to `2.924564535875448e+17`, which
-# denotes its neighbour. The Dragonbox core underneath it,
-# `_to_decimal`, returns the same digits for both of those doubles, so
-# the shortfall is in the digit generation rather than in the
-# formatting around it. A JSON writer built on that can emit a number
-# that nothing, including this library, reads back as what was
-# written, which is the one property a serializer may not lose.
-#
-# Grisu2 (Loitsch, "Printing Floating-Point Numbers Quickly and
-# Accurately with Integers", PLDI 2010) generates digits from a
-# 64-bit fixed-point approximation with an explicit uncertainty
-# interval, and only emits a digit string it has proved lies inside
-# the rounding interval of the original double. So its output always
-# reads back as the value it came from. It is not always the shortest
-# such string -- in roughly one case in a thousand it emits one digit
-# more than necessary -- but it is never wrong, and one extra digit is
-# a far better failure than a different number.
-#
-# The cached powers of ten are the standard table: 87 entries at
-# every eighth decimal exponent from 1e-348 to 1e340, each a 64-bit
-# normalized significand with its binary exponent. Between them, one
-# 64x64 multiply reaches any decimal exponent in range.
+# Implements Raffaello Giulietti's Schubfach algorithm (2020): computes the
+# exact shortest round-to-even decimal significand and exponent for every
+# finite positive `Float64` (including subnormals) using a single 128-bit
+# power-of-10 lookup from `.rodata` via `global_constant` -- zero stack
+# table copies, zero digit-by-digit loop, and zero fallback.
 
-from std.bit import count_leading_zeros
+from std.builtin.globals import global_constant
 from std.memory import bitcast
 
-comptime _POW10_COUNT = 87
-comptime _POW10_MIN_K = -348
-comptime _POW10_STEP = 8
-
-comptime _POW10_SIGNIFICAND = _make_pow10_significand()
-comptime _POW10_EXPONENT = _make_pow10_exponent()
+comptime _K_MIN: Int = -292
+comptime _K_COUNT: Int = 617
+comptime _G_TABLE = _make_g_table()
 
 
-def _make_pow10_significand(out table: Array[UInt64, _POW10_COUNT]):
-    """Cached powers of ten as normalized 64-bit significands."""
-    table = Array[UInt64, _POW10_COUNT](uninitialized=True)
-    table[0] = 0xFA8FD5A0081C0288
-    table[1] = 0xBAAEE17FA23EBF76
-    table[2] = 0x8B16FB203055AC76
-    table[3] = 0xCF42894A5DCE35EA
-    table[4] = 0x9A6BB0AA55653B2D
-    table[5] = 0xE61ACF033D1A45DF
-    table[6] = 0xAB70FE17C79AC6CA
-    table[7] = 0xFF77B1FCBEBCDC4F
-    table[8] = 0xBE5691EF416BD60C
-    table[9] = 0x8DD01FAD907FFC3C
-    table[10] = 0xD3515C2831559A83
-    table[11] = 0x9D71AC8FADA6C9B5
-    table[12] = 0xEA9C227723EE8BCB
-    table[13] = 0xAECC49914078536D
-    table[14] = 0x823C12795DB6CE57
-    table[15] = 0xC21094364DFB5637
-    table[16] = 0x9096EA6F3848984F
-    table[17] = 0xD77485CB25823AC7
-    table[18] = 0xA086CFCD97BF97F4
-    table[19] = 0xEF340A98172AACE5
-    table[20] = 0xB23867FB2A35B28E
-    table[21] = 0x84C8D4DFD2C63F3B
-    table[22] = 0xC5DD44271AD3CDBA
-    table[23] = 0x936B9FCEBB25C996
-    table[24] = 0xDBAC6C247D62A584
-    table[25] = 0xA3AB66580D5FDAF6
-    table[26] = 0xF3E2F893DEC3F126
-    table[27] = 0xB5B5ADA8AAFF80B8
-    table[28] = 0x87625F056C7C4A8B
-    table[29] = 0xC9BCFF6034C13053
-    table[30] = 0x964E858C91BA2655
-    table[31] = 0xDFF9772470297EBD
-    table[32] = 0xA6DFBD9FB8E5B88F
-    table[33] = 0xF8A95FCF88747D94
-    table[34] = 0xB94470938FA89BCF
-    table[35] = 0x8A08F0F8BF0F156B
-    table[36] = 0xCDB02555653131B6
-    table[37] = 0x993FE2C6D07B7FAC
-    table[38] = 0xE45C10C42A2B3B06
-    table[39] = 0xAA242499697392D3
-    table[40] = 0xFD87B5F28300CA0E
-    table[41] = 0xBCE5086492111AEB
-    table[42] = 0x8CBCCC096F5088CC
-    table[43] = 0xD1B71758E219652C
-    table[44] = 0x9C40000000000000
-    table[45] = 0xE8D4A51000000000
-    table[46] = 0xAD78EBC5AC620000
-    table[47] = 0x813F3978F8940984
-    table[48] = 0xC097CE7BC90715B3
-    table[49] = 0x8F7E32CE7BEA5C70
-    table[50] = 0xD5D238A4ABE98068
-    table[51] = 0x9F4F2726179A2245
-    table[52] = 0xED63A231D4C4FB27
-    table[53] = 0xB0DE65388CC8ADA8
-    table[54] = 0x83C7088E1AAB65DB
-    table[55] = 0xC45D1DF942711D9A
-    table[56] = 0x924D692CA61BE758
-    table[57] = 0xDA01EE641A708DEA
-    table[58] = 0xA26DA3999AEF774A
-    table[59] = 0xF209787BB47D6B85
-    table[60] = 0xB454E4A179DD1877
-    table[61] = 0x865B86925B9BC5C2
-    table[62] = 0xC83553C5C8965D3D
-    table[63] = 0x952AB45CFA97A0B3
-    table[64] = 0xDE469FBD99A05FE3
-    table[65] = 0xA59BC234DB398C25
-    table[66] = 0xF6C69A72A3989F5C
-    table[67] = 0xB7DCBF5354E9BECE
-    table[68] = 0x88FCF317F22241E2
-    table[69] = 0xCC20CE9BD35C78A5
-    table[70] = 0x98165AF37B2153DF
-    table[71] = 0xE2A0B5DC971F303A
-    table[72] = 0xA8D9D1535CE3B396
-    table[73] = 0xFB9B7CD9A4A7443C
-    table[74] = 0xBB764C4CA7A44410
-    table[75] = 0x8BAB8EEFB6409C1A
-    table[76] = 0xD01FEF10A657842C
-    table[77] = 0x9B10A4E5E9913129
-    table[78] = 0xE7109BFBA19C0C9D
-    table[79] = 0xAC2820D9623BF429
-    table[80] = 0x80444B5E7AA7CF85
-    table[81] = 0xBF21E44003ACDD2D
-    table[82] = 0x8E679C2F5E44FF8F
-    table[83] = 0xD433179D9C8CB841
-    table[84] = 0x9E19DB92B4E31BA9
-    table[85] = 0xEB96BF6EBADF77D9
-    table[86] = 0xAF87023B9BF0EE6B
-
-
-def _make_pow10_exponent(out table: Array[Int32, _POW10_COUNT]):
-    """Binary exponents matching `_POW10_SIGNIFICAND`."""
-    table = Array[Int32, _POW10_COUNT](uninitialized=True)
-    table[0] = -1220
-    table[1] = -1193
-    table[2] = -1166
-    table[3] = -1140
-    table[4] = -1113
-    table[5] = -1087
-    table[6] = -1060
-    table[7] = -1034
-    table[8] = -1007
-    table[9] = -980
-    table[10] = -954
-    table[11] = -927
-    table[12] = -901
-    table[13] = -874
-    table[14] = -847
-    table[15] = -821
-    table[16] = -794
-    table[17] = -768
-    table[18] = -741
-    table[19] = -715
-    table[20] = -688
-    table[21] = -661
-    table[22] = -635
-    table[23] = -608
-    table[24] = -582
-    table[25] = -555
-    table[26] = -529
-    table[27] = -502
-    table[28] = -475
-    table[29] = -449
-    table[30] = -422
-    table[31] = -396
-    table[32] = -369
-    table[33] = -343
-    table[34] = -316
-    table[35] = -289
-    table[36] = -263
-    table[37] = -236
-    table[38] = -210
-    table[39] = -183
-    table[40] = -157
-    table[41] = -130
-    table[42] = -103
-    table[43] = -77
-    table[44] = -50
-    table[45] = -24
-    table[46] = 3
-    table[47] = 30
-    table[48] = 56
-    table[49] = 83
-    table[50] = 109
-    table[51] = 136
-    table[52] = 162
-    table[53] = 189
-    table[54] = 216
-    table[55] = 242
-    table[56] = 269
-    table[57] = 295
-    table[58] = 322
-    table[59] = 348
-    table[60] = 375
-    table[61] = 402
-    table[62] = 428
-    table[63] = 455
-    table[64] = 481
-    table[65] = 508
-    table[66] = 534
-    table[67] = 561
-    table[68] = 588
-    table[69] = 614
-    table[70] = 641
-    table[71] = 667
-    table[72] = 694
-    table[73] = 720
-    table[74] = 747
-    table[75] = 774
-    table[76] = 800
-    table[77] = 827
-    table[78] = 853
-    table[79] = 880
-    table[80] = 907
-    table[81] = 933
-    table[82] = 960
-    table[83] = 986
-    table[84] = 1013
-    table[85] = 1039
-    table[86] = 1066
-
-
-# ---------------------------------------------------------------------------
-# Fixed-point arithmetic
-# ---------------------------------------------------------------------------
-
-
-@fieldwise_init
-struct _DiyFp(ImplicitlyCopyable):
-    """A significand and a binary exponent: `f * 2**e`.
-
-    Deliberately not a `Float64`: the whole point is to do the digit
-    generation in integer arithmetic, where the error is exactly
-    trackable rather than accumulated silently.
+def _make_g_table(out table: Array[UInt64, _K_COUNT * 2]):
+    """Interleaved (g1, g0) 127-bit cached powers of ten for e in [-292, 324].
     """
-
-    var f: UInt64
-    var e: Int
-
-
-comptime _SIGNIFICAND_BITS = 52
-comptime _EXPONENT_BIAS = 0x3FF + _SIGNIFICAND_BITS
-comptime _HIDDEN_BIT: UInt64 = UInt64(1) << UInt64(52)
-comptime _SIGNIFICAND_MASK: UInt64 = _HIDDEN_BIT - 1
-comptime _EXPONENT_MASK: UInt64 = UInt64(0x7FF) << 52
+    table = Array[UInt64, _K_COUNT * 2](uninitialized=True)
+    table[0] = 0x7FBBD8FE5F5E6E27
+    table[1] = 0x92F4744E09DD87BE
+    table[2] = 0x4FD5679EFB9B04D8
+    table[3] = 0xBBD8C8B0C62A74D7
+    table[4] = 0x63CAC186BA81C60E
+    table[5] = 0xEACEFADCF7B5120C
+    table[6] = 0x7CBD71E869223792
+    table[7] = 0xA582B99435A2568F
+    table[8] = 0x4DF6673141B562BB
+    table[9] = 0xA771B3FCA185761A
+    table[10] = 0x617400FD9222BB6A
+    table[11] = 0x914E20FBC9E6D3A0
+    table[12] = 0x79D1013CF6AB6A45
+    table[13] = 0x35A1A93ABC608888
+    table[14] = 0x4C22A0C61A2B226B
+    table[15] = 0x418509C4B5BC5555
+    table[16] = 0x5F2B48F7A0B5EB06
+    table[17] = 0x11E64C35E32B6AAA
+    table[18] = 0x76F61B3588E365C7
+    table[19] = 0x965FDF435BF64555
+    table[20] = 0x4A59D101758E1F9C
+    table[21] = 0xBDFBEB8A1979EB55
+    table[22] = 0x5CF04541D2F1A783
+    table[23] = 0xED7AE66C9FD8662A
+    table[24] = 0x742C569247AE1164
+    table[25] = 0xE8D9A007C7CE7FB5
+    table[26] = 0x489BB61B6CCCCADF
+    table[27] = 0x11880404DCE10FD1
+    table[28] = 0x5AC2A3A247FFFD96
+    table[29] = 0xD5EA0506141953C6
+    table[30] = 0x71734C8AD9FFFCFC
+    table[31] = 0x8B648647991FA8B7
+    table[32] = 0x46E80FD6C83FFE1D
+    table[33] = 0xD71ED3ECBFB3C972
+    table[34] = 0x58A213CC7A4FFDA5
+    table[35] = 0x4CE688E7EFA0BBCF
+    table[36] = 0x6ECA98BF98E3FD0E
+    table[37] = 0xA0202B21EB88EAC2
+    table[38] = 0x453E9F77BF8E7E29
+    table[39] = 0x24141AF5333592BA
+    table[40] = 0x568E4755AF721DB3
+    table[41] = 0x6D1921B28002F768
+    table[42] = 0x6C31D92B1B4EA520
+    table[43] = 0x485F6A1F2003B542
+    table[44] = 0x439F27BAF1112734
+    table[45] = 0x2D3BA25374025149
+    table[46] = 0x5486F1A9AD557101
+    table[47] = 0x388A8AE85102E59C
+    table[48] = 0x69A8AE1418AACD41
+    table[49] = 0x86AD2DA265439F02
+    table[50] = 0x42096CCC8F6AC048
+    table[51] = 0xF42C3C857F4A4362
+    table[52] = 0x528BC7FFB345705B
+    table[53] = 0x31374BA6DF1CD43A
+    table[54] = 0x672EB9FFA016CC71
+    table[55] = 0xFD851E9096E40948
+    table[56] = 0x407D343FC40E3FC7
+    table[57] = 0x3E73331A5E4E85CD
+    table[58] = 0x509C814FB511CFB9
+    table[59] = 0x0E0FFFE0F5E22741
+    table[60] = 0x64C3A1A3A25643A7
+    table[61] = 0x5193FFD9335AB111
+    table[62] = 0x7DF48A0C8AEBD491
+    table[63] = 0x25F8FFCF80315D55
+    table[64] = 0x4EB8D647D6D364DA
+    table[65] = 0xB7BB9FE1B01EDA55
+    table[66] = 0x62670BD9CC883E11
+    table[67] = 0x65AA87DA1C2690EA
+    table[68] = 0x7B00CED03FAA4D95
+    table[69] = 0xBF1529D0A3303525
+    table[70] = 0x4CE0814227CA707D
+    table[71] = 0x976D3A2265FE2137
+    table[72] = 0x6018A192B1BD0C9C
+    table[73] = 0xFD4888AAFF7DA985
+    table[74] = 0x781EC9F75E2C4FC4
+    table[75] = 0x3C9AAAD5BF5D13E6
+    table[76] = 0x4B133E3A9ADBB1DA
+    table[77] = 0xA5E0AAC5979A2C70
+    table[78] = 0x5DD80DC941929E51
+    table[79] = 0x4F58D576FD80B78C
+    table[80] = 0x754E113B91F745E5
+    table[81] = 0xA32F0AD4BCE0E56F
+    table[82] = 0x4950CAC53B3A8BAF
+    table[83] = 0x85FD66C4F60C8F65
+    table[84] = 0x5BA4FD768A092E9B
+    table[85] = 0x677CC076338FB33E
+    table[86] = 0x728E3CD42C8B7A42
+    table[87] = 0x415BF093C073A00E
+    table[88] = 0x4798E6049BD72C69
+    table[89] = 0x68D9765C58484409
+    table[90] = 0x597F1F85C2CCF783
+    table[91] = 0xC30FD3F36E5A550B
+    table[92] = 0x6FDEE76733803564
+    table[93] = 0xB3D3C8F049F0EA4E
+    table[94] = 0x45EB50A08030215E
+    table[95] = 0xF0645D962E369271
+    table[96] = 0x576624C8A03C29B6
+    table[97] = 0xAC7D74FBB9C4370D
+    table[98] = 0x6D3FADFAC84B3424
+    table[99] = 0x579CD23AA83544D0
+    table[100] = 0x4447CCBCBD2F0096
+    table[101] = 0xB6C20364A9214B02
+    table[102] = 0x5559BFEBEC7AC0BC
+    table[103] = 0x6472843DD3699DC2
+    table[104] = 0x6AB02FE6E79970EB
+    table[105] = 0x7D8F254D48440533
+    table[106] = 0x42AE1DF050BFE693
+    table[107] = 0x2E7977504D2A8340
+    table[108] = 0x5359A56C64EFE037
+    table[109] = 0xFA17D52460752410
+    table[110] = 0x68300EC77E2BD845
+    table[111] = 0xF89DCA6D78926D14
+    table[112] = 0x411E093CAEDB672B
+    table[113] = 0xBB629E846B5B842D
+    table[114] = 0x51658B8BDA9240F6
+    table[115] = 0xAA3B462586326538
+    table[116] = 0x65BEEE6ED136D134
+    table[117] = 0x54CA17AEE7BEFE85
+    table[118] = 0x7F2EAA0A85848581
+    table[119] = 0x69FC9D9AA1AEBE27
+    table[120] = 0x4F7D2A469372D370
+    table[121] = 0xE23DE280A50D36D8
+    table[122] = 0x635C74D8384F884D
+    table[123] = 0x1ACD5B20CE50848E
+    table[124] = 0x7C33920E46636A60
+    table[125] = 0x6180B1E901E4A5B2
+    table[126] = 0x4DA03B48EBFE227C
+    table[127] = 0x3CF06F31A12EE78F
+    table[128] = 0x61084A1B26FDAB1B
+    table[129] = 0x4C2C8AFE097AA173
+    table[130] = 0x794A5CA1F0BD15E2
+    table[131] = 0x1F37ADBD8BD949CF
+    table[132] = 0x4BCE79E536762DAD
+    table[133] = 0x5382CC967767CE22
+    table[134] = 0x5EC2185E8413B918
+    table[135] = 0xA8637FBC1541C1AA
+    table[136] = 0x76729E762518A75E
+    table[137] = 0xD27C5FAB1A923215
+    table[138] = 0x4A07A309D72F689B
+    table[139] = 0x438DBBCAF09B5F4D
+    table[140] = 0x5C898BCC4CFB42C2
+    table[141] = 0x14712ABDACC23720
+    table[142] = 0x73ABEEBF603A1372
+    table[143] = 0x998D756D17F2C4E8
+    table[144] = 0x484B75379C244C27
+    table[145] = 0x9FF869642EF7BB11
+    table[146] = 0x5A5E5285832D5F31
+    table[147] = 0x87F683BD3AB5A9D5
+    table[148] = 0x70F5E726E3F8B6FD
+    table[149] = 0xE9F424AC8963144B
+    table[150] = 0x4699B0784E7B725E
+    table[151] = 0xB23896EBD5DDECAF
+    table[152] = 0x58401C96621A4EF6
+    table[153] = 0x5EC6BCA6CB5567DA
+    table[154] = 0x6E5023BBFAA0E2B3
+    table[155] = 0xF6786BD07E2AC1D1
+    table[156] = 0x44F216557CA48DB0
+    table[157] = 0x7A0B43624EDAB923
+    table[158] = 0x562E9BEADBCDB11C
+    table[159] = 0x988E143AE291676B
+    table[160] = 0x6BBA42E592C11D63
+    table[161] = 0xBEB199499B35C146
+    table[162] = 0x435469CF7BB8B25E
+    table[163] = 0x572EFFCE010198CC
+    table[164] = 0x542984435AA6DEF5
+    table[165] = 0xECFABFC18141FEFF
+    table[166] = 0x6933E554315096B3
+    table[167] = 0x68396FB1E1927EBE
+    table[168] = 0x41C06F549ED25E30
+    table[169] = 0x2123E5CF2CFB8F37
+    table[170] = 0x52308B29C686F5BC
+    table[171] = 0x296CDF42F83A7305
+    table[172] = 0x66BCADF43828B32B
+    table[173] = 0x33C81713B6490FC6
+    table[174] = 0x4035ECB8A3196FFB
+    table[175] = 0x005D0E6C51EDA9DC
+    table[176] = 0x504367E6CBDFCBF9
+    table[177] = 0xC074520766691453
+    table[178] = 0x645441E07ED7BEF8
+    table[179] = 0x3091668940035967
+    table[180] = 0x7D6952589E8DAEB6
+    table[181] = 0x3CB5C02B90042FC1
+    table[182] = 0x4E61D37763188D31
+    table[183] = 0xE5F1981B3A029DD9
+    table[184] = 0x61FA48553BDEB07E
+    table[185] = 0x5F6DFE220883454F
+    table[186] = 0x7A78DA6A8AD65C9D
+    table[187] = 0xF7497DAA8AA416A3
+    table[188] = 0x4C8B888296C5F9E2
+    table[189] = 0xBA8DEE8A96A68E26
+    table[190] = 0x5FAE6AA33C77785B
+    table[191] = 0x69316A2D3C5031AF
+    table[192] = 0x779A054C0B955672
+    table[193] = 0x437DC4B88B643E1B
+    table[194] = 0x4AC0434F873D5607
+    table[195] = 0x6A2E9AF3571EA6D1
+    table[196] = 0x5D705423690CAB89
+    table[197] = 0x44BA41B02CE65085
+    table[198] = 0x74CC692C434FD66B
+    table[199] = 0x95E8D21C381FE4A6
+    table[200] = 0x48FFC1BBAA11E603
+    table[201] = 0x3DB18351A313EEE8
+    table[202] = 0x5B3FB22A94965F84
+    table[203] = 0x0D1DE4260BD8EAA2
+    table[204] = 0x720F9EB539BBF765
+    table[205] = 0x10655D2F8ECF254A
+    table[206] = 0x4749C33144157A9F
+    table[207] = 0x2A3F5A3DB941774F
+    table[208] = 0x591C33FD951AD946
+    table[209] = 0xF4CF30CD2791D522
+    table[210] = 0x6F6340FCFA618F98
+    table[211] = 0xB202FD0071764A6B
+    table[212] = 0x459E089E1C7CF9BF
+    table[213] = 0x6F41DE2046E9EE83
+    table[214] = 0x57058AC5A39C382F
+    table[215] = 0x4B1255A858A46A23
+    table[216] = 0x6CC6ED770C83463B
+    table[217] = 0x1DD6EB126ECD84AC
+    table[218] = 0x43FC546A67D20BE4
+    table[219] = 0xF2A652EB854072EC
+    table[220] = 0x54FB698501C68EDE
+    table[221] = 0x2F4FE7A666908FA7
+    table[222] = 0x6A3A43E642383295
+    table[223] = 0xBB23E1900034B390
+    table[224] = 0x42646A6FE9631F9D
+    table[225] = 0x94F66CFA0020F03A
+    table[226] = 0x52FD850BE3BBE784
+    table[227] = 0xFA34083880292C49
+    table[228] = 0x67BCE64EDCAAE166
+    table[229] = 0x38C10A46A033775B
+    table[230] = 0x40D60FF149EACCDF
+    table[231] = 0xE378A66C24202A99
+    table[232] = 0x510B93ED9C658017
+    table[233] = 0xDC56D0072D28353F
+    table[234] = 0x654E78E9037EE01D
+    table[235] = 0xD36C8408F872428F
+    table[236] = 0x7EA21723445E9825
+    table[237] = 0x4847A50B368ED332
+    table[238] = 0x4F254E760ABB1F17
+    table[239] = 0x4D2CC72702194400
+    table[240] = 0x62EEA2138D69E6DD
+    table[241] = 0x2077F8F0C29F94FF
+    table[242] = 0x7BAA4A9870C46094
+    table[243] = 0x6895F72CF3477A3F
+    table[244] = 0x4D4A6E9F467ABC5C
+    table[245] = 0xC15DBA7C180CAC68
+    table[246] = 0x609D0A4718196B73
+    table[247] = 0xF1B5291B1E0FD781
+    table[248] = 0x78C44CD8DE1FC650
+    table[249] = 0xEE227361E593CD61
+    table[250] = 0x4B7AB0078AD3DBF2
+    table[251] = 0x94D5881D2F7C605D
+    table[252] = 0x5E595C096D88D2EF
+    table[253] = 0x3A0AEA247B5B7874
+    table[254] = 0x75EFB30BC8EB07AB
+    table[255] = 0x088DA4AD9A325691
+    table[256] = 0x49B5CFE75D92E4CA
+    table[257] = 0xE55886EC805F761B
+    table[258] = 0x5C2343E134F79DFD
+    table[259] = 0x9EAEA8A7A07753A2
+    table[260] = 0x732C14D98235857D
+    table[261] = 0x065A52D18895288A
+    table[262] = 0x47FB8D07F161736E
+    table[263] = 0x23F873C2F55D3956
+    table[264] = 0x59FA7049EDB9D049
+    table[265] = 0xACF690B3B2B487AC
+    table[266] = 0x70790C5C6928445C
+    table[267] = 0x183434E09F61A997
+    table[268] = 0x464BA7B9C1B92AB9
+    table[269] = 0x8F20A10C639D09FE
+    table[270] = 0x57DE91A832277567
+    table[271] = 0xF2E8C94F7C844C7E
+    table[272] = 0x6DD636123EB152C1
+    table[273] = 0xEFA2FBA35BA55F9D
+    table[274] = 0x44A5E1CB672ED3B9
+    table[275] = 0x35C5DD4619475BC2
+    table[276] = 0x55CF5A3E40FA88A7
+    table[277] = 0x833754979F9932B3
+    table[278] = 0x6B4330CDD1392AD1
+    table[279] = 0x640529BD877F7F5F
+    table[280] = 0x4309FE80A2C3BAC2
+    table[281] = 0xDE833A1674AFAF9C
+    table[282] = 0x53CC7E20CB74A973
+    table[283] = 0x9624089C11DB9B83
+    table[284] = 0x68BF9DA8FE51D3D0
+    table[285] = 0x7BAD0AC316528263
+    table[286] = 0x4177C2899EF32462
+    table[287] = 0x4D4C26B9EDF3917E
+    table[288] = 0x51D5B32C06AFED7A
+    table[289] = 0xE09F3068697075DE
+    table[290] = 0x664B1FF7085BE8D9
+    table[291] = 0x98C6FC8283CC9355
+    table[292] = 0x7FDDE7F4CA72E30F
+    table[293] = 0xFEF8BBA324BFB82A
+    table[294] = 0x4FEAB0F8FE87CDE9
+    table[295] = 0xFF5B7545F6F7D31A
+    table[296] = 0x63E55D373E29C164
+    table[297] = 0x7F32529774B5C7E1
+    table[298] = 0x7CDEB4850DB431BD
+    table[299] = 0x9EFEE73D51E339D9
+    table[300] = 0x4E0B30D328909F16
+    table[301] = 0x835F5086532E0428
+    table[302] = 0x618DFD07F2B4C6DC
+    table[303] = 0x243724A7E7F98532
+    table[304] = 0x79F17C49EF61F893
+    table[305] = 0x2D44EDD1E1F7E67E
+    table[306] = 0x4C36EDAE359D3B5B
+    table[307] = 0xFC4B14A32D3AF00F
+    table[308] = 0x5F44A919C3048A32
+    table[309] = 0xFB5DD9CBF889AC12
+    table[310] = 0x7715D36033C5ACBF
+    table[311] = 0xBA35503EF6AC1717
+    table[312] = 0x4A6DA41C205B8BF7
+    table[313] = 0xD46152275A2B8E6F
+    table[314] = 0x5D090D2328726EF5
+    table[315] = 0xC979A6B130B6720A
+    table[316] = 0x744B506BF28F0AB3
+    table[317] = 0x3BD8105D7CE40E8C
+    table[318] = 0x48AF1243779966B0
+    table[319] = 0x05670A3A6E0E8918
+    table[320] = 0x5ADAD6D4557FC05C
+    table[321] = 0x06C0CCC909922B5E
+    table[322] = 0x71918C896ADFB073
+    table[323] = 0x0870FFFB4BF6B635
+    table[324] = 0x46FAF7D5E2CBCE47
+    table[325] = 0xE5469FFD0F7A31E1
+    table[326] = 0x58B9B5CB5B7EC1D9
+    table[327] = 0xDE9847FC5358BE5A
+    table[328] = 0x6EE8233E325E7250
+    table[329] = 0x563E59FB682EEDF0
+    table[330] = 0x45511606DF7B0772
+    table[331] = 0x35E6F83D211D54B6
+    table[332] = 0x56A55B889759C94E
+    table[333] = 0xC360B64C6964A9E4
+    table[334] = 0x6C4EB26ABD303BA2
+    table[335] = 0x7438E3DF83BDD45C
+    table[336] = 0x43B12F82B63E2545
+    table[337] = 0x88A38E6BB256A4BA
+    table[338] = 0x549D7B6363CDAE96
+    table[339] = 0xEACC72069EEC4DE8
+    table[340] = 0x69C4DA3C3CC11A3C
+    table[341] = 0xA57F8E8846A76162
+    table[342] = 0x421B0865A5F8B065
+    table[343] = 0xE76FB9152C289CDE
+    table[344] = 0x52A1CA7F0F76DC7F
+    table[345] = 0x614BA75A7732C415
+    table[346] = 0x674A3D1ED354939F
+    table[347] = 0x399E913114FF751A
+    table[348] = 0x408E66334414DC43
+    table[349] = 0x84031ABEAD1FA930
+    table[350] = 0x50B1FFC0151A1354
+    table[351] = 0x6503E16E5867937C
+    table[352] = 0x64DE7FB01A609829
+    table[353] = 0x7E44D9C9EE81785B
+    table[354] = 0x7E161F9C20F8BE33
+    table[355] = 0xDDD6103C6A21D672
+    table[356] = 0x4ECDD3C1949B76E0
+    table[357] = 0x6AA5CA25C2552607
+    table[358] = 0x628148B1F9C25498
+    table[359] = 0x854F3CAF32EA6F89
+    table[360] = 0x7B219ADE7832E9BE
+    table[361] = 0xA6A30BDAFFA50B6B
+    table[362] = 0x4CF500CB0B1FD217
+    table[363] = 0x2825E768DFC72723
+    table[364] = 0x603240FDCDE7C69C
+    table[365] = 0xF22F614317B8F0EC
+    table[366] = 0x783ED13D4161B844
+    table[367] = 0x2EBB3993DDA72D27
+    table[368] = 0x4B2742C648DD132A
+    table[369] = 0x9D3503FC6A887C38
+    table[370] = 0x5DF11377DB1457F5
+    table[371] = 0x448244FB852A9B46
+    table[372] = 0x756D5855D1D96DF2
+    table[373] = 0x95A2D63A66754218
+    table[374] = 0x49645735A327E4B7
+    table[375] = 0x9D85C5E48009494F
+    table[376] = 0x5BBD6D030BF1DDE5
+    table[377] = 0x84E7375DA00B9BA3
+    table[378] = 0x72ACC843CEEE555E
+    table[379] = 0xE6210535080E828B
+    table[380] = 0x47ABFD2A6154F55B
+    table[381] = 0x4FD4A34125091197
+    table[382] = 0x5996FC74F9AA32B2
+    table[383] = 0x23C9CC116E4B55FD
+    table[384] = 0x6FFCBB923814BF5E
+    table[385] = 0xACBC3F15C9DE2B7C
+    table[386] = 0x45FDF53B630CF79B
+    table[387] = 0x2BF5A76D9E2ADB2E
+    table[388] = 0x577D728A3BD03581
+    table[389] = 0xF6F3114905B591F9
+    table[390] = 0x6D5CCF2CCAC442E2
+    table[391] = 0x74AFD59B4722F677
+    table[392] = 0x445A017BFEBAA9CD
+    table[393] = 0x88EDE5810C75DA0B
+    table[394] = 0x557081DAFE695440
+    table[395] = 0xEB295EE14F93508D
+    table[396] = 0x6ACCA251BE03A951
+    table[397] = 0x25F3B699A37824B0
+    table[398] = 0x42BFE57316C249D2
+    table[399] = 0xB7B85220062B16EE
+    table[400] = 0x536FDECFDC72DC47
+    table[401] = 0x65A666A807B5DCAA
+    table[402] = 0x684BD683D38F9359
+    table[403] = 0x3F10005209A353D4
+    table[404] = 0x412F66126439BC17
+    table[405] = 0xC76A003346061465
+    table[406] = 0x517B3F96FD482B1D
+    table[407] = 0xB94480401787997E
+    table[408] = 0x65DA0F7CBC9A35E5
+    table[409] = 0x2795A0501D697FDD
+    table[410] = 0x7F50935BEBC0C35E
+    table[411] = 0x717B086424C3DFD5
+    table[412] = 0x4F925C1973587A1B
+    table[413] = 0x06ECE53E96FA6BE5
+    table[414] = 0x6376F31FD02E98A1
+    table[415] = 0xC8A81E8E3CB906DE
+    table[416] = 0x7C54AFE7C43A3ECA
+    table[417] = 0x3AD22631CBE74896
+    table[418] = 0x4DB4EDF0DAA4673E
+    table[419] = 0x64C357DF1F708D5E
+    table[420] = 0x6122296D114D810D
+    table[421] = 0xFDF42DD6E74CB0B5
+    table[422] = 0x796AB3C855A0E151
+    table[423] = 0x7D71394CA11FDCE2
+    table[424] = 0x4BE2B05D35848CD2
+    table[425] = 0xEE66C3CFE4B3EA0E
+    table[426] = 0x5EDB5C7482E5B007
+    table[427] = 0xAA0074C3DDE0E491
+    table[428] = 0x76923391A39F1C09
+    table[429] = 0x948091F4D5591DB5
+    table[430] = 0x4A1B603B06437185
+    table[431] = 0xFCD05B390557B291
+    table[432] = 0x5CA23849C7D44DE7
+    table[433] = 0x7C04720746AD9F35
+    table[434] = 0x73CAC65C39C96161
+    table[435] = 0x5B058E8918590703
+    table[436] = 0x485EBBF9A41DDCDC
+    table[437] = 0xD8E37915AF37A462
+    table[438] = 0x5A766AF80D255414
+    table[439] = 0x0F1C575B1B058D7A
+    table[440] = 0x711405B6106EA919
+    table[441] = 0x12E36D31E1C6F0D9
+    table[442] = 0x46AC8391CA4529AF
+    table[443] = 0xABCE243F2D1C5688
+    table[444] = 0x5857A4763CD6741B
+    table[445] = 0x96C1AD4EF8636C29
+    table[446] = 0x6E6D8D93CC0C1122
+    table[447] = 0x7C7218A2B67C4733
+    table[448] = 0x4504787C5F878AB5
+    table[449] = 0x8DC74F65B20DAC80
+    table[450] = 0x5645969B77696D62
+    table[451] = 0xF139233F1E9117A0
+    table[452] = 0x6BD6FC425543C8BB
+    table[453] = 0xAD876C0EE6355D88
+    table[454] = 0x43665DA9754A5D75
+    table[455] = 0x4C74A3894FE15A75
+    table[456] = 0x543FF513D29CF4D2
+    table[457] = 0x9F91CC6BA3D9B113
+    table[458] = 0x694FF258C7443207
+    table[459] = 0x47763F868CD01D57
+    table[460] = 0x41D1F7777C8A9F44
+    table[461] = 0x8CA9E7B418021257
+    table[462] = 0x524675555BAD4715
+    table[463] = 0xAFD461A11E0296EC
+    table[464] = 0x66D812AAB29898DB
+    table[465] = 0x1BC97A0965833CA7
+    table[466] = 0x40470BAAAF9F5F88
+    table[467] = 0xF15DEC45DF7205E9
+    table[468] = 0x5058CE955B87376B
+    table[469] = 0x2DB56757574E8763
+    table[470] = 0x646F023AB2690545
+    table[471] = 0xF922C12D2D22293B
+    table[472] = 0x7D8AC2C95F034697
+    table[473] = 0x776B7178786AB38A
+    table[474] = 0x4E76B9BDDB620C1E
+    table[475] = 0xAAA326EB4B42B036
+    table[476] = 0x6214682D523A8F26
+    table[477] = 0x554BF0A61E135C44
+    table[478] = 0x7A998238A6C932EF
+    table[479] = 0xEA9EECCFA5983355
+    table[480] = 0x4C9FF163683DBFD5
+    table[481] = 0xF2A35401C77F2015
+    table[482] = 0x5FC7EDBC424D2FCB
+    table[483] = 0x6F4C2902395EE81A
+    table[484] = 0x77B9E92B52E07BBE
+    table[485] = 0x4B1F3342C7B6A221
+    table[486] = 0x4AD431BB13CC4D56
+    table[487] = 0xEEF38009BCD22555
+    table[488] = 0x5D893E29D8BF60AC
+    table[489] = 0xAAB0600C2C06AEAA
+    table[490] = 0x74EB8DB44EEF38D7
+    table[491] = 0xD55C780F37085A54
+    table[492] = 0x49133890B1558386
+    table[493] = 0xE559CB0982653875
+    table[494] = 0x5B5806B4DDAAE468
+    table[495] = 0x9EB03DCBE2FE8692
+    table[496] = 0x722E086215159D82
+    table[497] = 0xC65C4D3EDBBE2836
+    table[498] = 0x475CC53D4D2D8271
+    table[499] = 0xBBF9B0474956D922
+    table[500] = 0x5933F68CA078E30E
+    table[501] = 0x2AF81C591BAC8F6A
+    table[502] = 0x6F80F42FC8971BD1
+    table[503] = 0xB5B6236F6297B345
+    table[504] = 0x45B0989DDD5E7163
+    table[505] = 0x1191D6259D9ED00B
+    table[506] = 0x571CBEC554B60DBB
+    table[507] = 0xD5F64BAF0506840E
+    table[508] = 0x6CE3EE76A9E3912A
+    table[509] = 0xCB73DE9AC6482511
+    table[510] = 0x440E750A2A2E3ABA
+    table[511] = 0xBF286B20BBED172B
+    table[512] = 0x5512124CB4B9C969
+    table[513] = 0x6EF285E8EAE85CF5
+    table[514] = 0x6A5696DFE1E83BC3
+    table[515] = 0xCAAF276325A27433
+    table[516] = 0x42761E4BED31255A
+    table[517] = 0x5EAD789DF78588A0
+    table[518] = 0x5313A5DEE87D6EB0
+    table[519] = 0xF658D6C57566EAC8
+    table[520] = 0x67D88F56A29CCA5D
+    table[521] = 0x33EF0C76D2C0A57A
+    table[522] = 0x40E7599625A1FE7A
+    table[523] = 0x407567CA43B8676C
+    table[524] = 0x51212FFBAF0A7E18
+    table[525] = 0xD092C1BCD4A68147
+    table[526] = 0x65697BFA9ACD1D9F
+    table[527] = 0x04B7722C09D02199
+    table[528] = 0x7EC3DAF941806506
+    table[529] = 0xC5E54EB70C4429FF
+    table[530] = 0x4F3A68DBC8F03F24
+    table[531] = 0x3BAF513267AA9A3F
+    table[532] = 0x63090312BB2C4EED
+    table[533] = 0x4A9B257F019540CF
+    table[534] = 0x7BCB43D769F762A8
+    table[535] = 0x9D41EEDEC1FA9103
+    table[536] = 0x4D5F0A66A23A9DA9
+    table[537] = 0x6249354B393C9AA2
+    table[538] = 0x60B6CD004AC94513
+    table[539] = 0xBADB829E078BC14A
+    table[540] = 0x78E480405D7B9658
+    table[541] = 0xA9926345896EB19D
+    table[542] = 0x4B8ED0283A6D3DF7
+    table[543] = 0x69FB7E0B75E52F02
+    table[544] = 0x5E72843249088D75
+    table[545] = 0x447A5D8E535E7AC3
+    table[546] = 0x760F253EDB4AB0D2
+    table[547] = 0x9598F4F1E8361973
+    table[548] = 0x49C97747490EAE83
+    table[549] = 0x9D7F99173121CFE8
+    table[550] = 0x5C3BD5191B525A24
+    table[551] = 0x84DF7F5CFD6A43E2
+    table[552] = 0x734ACA5F6226F0AD
+    table[553] = 0xA6175F343CC4D4DA
+    table[554] = 0x480EBE7B9D58566C
+    table[555] = 0x87CE9B80A5FB0509
+    table[556] = 0x5A126E1A84AE6C07
+    table[557] = 0xA9C24260CF79C64B
+    table[558] = 0x709709A125DA0709
+    table[559] = 0x9432D2F9035837DD
+    table[560] = 0x465E6604B7A84465
+    table[561] = 0xFC9FC3DBA21722EA
+    table[562] = 0x57F5FF85E592557F
+    table[563] = 0x7BC7B4D28A9CEBA5
+    table[564] = 0x6DF37F675EF6EADF
+    table[565] = 0x5AB9A2072D44268E
+    table[566] = 0x44B82FA09B5A52CB
+    table[567] = 0x98B405447C4A9819
+    table[568] = 0x55E63B88C230E77E
+    table[569] = 0x7EE106959B5D3E1F
+    table[570] = 0x6B5FCA6AF2BD215E
+    table[571] = 0x1E99483B02348DA7
+    table[572] = 0x431BDE82D7B634DA
+    table[573] = 0xD31FCD24E160D888
+    table[574] = 0x53E2D6238DA3C211
+    table[575] = 0x87E7C06E19B90EAA
+    table[576] = 0x68DB8BAC710CB295
+    table[577] = 0xE9E1B089A0275255
+    table[578] = 0x4189374BC6A7EF9D
+    table[579] = 0xB22D0E5604189375
+    table[580] = 0x51EB851EB851EB85
+    table[581] = 0x1EB851EB851EB852
+    table[582] = 0x6666666666666666
+    table[583] = 0x6666666666666667
+    table[584] = 0x4000000000000000
+    table[585] = 0x0000000000000000
+    table[586] = 0x5000000000000000
+    table[587] = 0x0000000000000000
+    table[588] = 0x6400000000000000
+    table[589] = 0x0000000000000000
+    table[590] = 0x7D00000000000000
+    table[591] = 0x0000000000000000
+    table[592] = 0x4E20000000000000
+    table[593] = 0x0000000000000000
+    table[594] = 0x61A8000000000000
+    table[595] = 0x0000000000000000
+    table[596] = 0x7A12000000000000
+    table[597] = 0x0000000000000000
+    table[598] = 0x4C4B400000000000
+    table[599] = 0x0000000000000000
+    table[600] = 0x5F5E100000000000
+    table[601] = 0x0000000000000000
+    table[602] = 0x7735940000000000
+    table[603] = 0x0000000000000000
+    table[604] = 0x4A817C8000000000
+    table[605] = 0x0000000000000000
+    table[606] = 0x5D21DBA000000000
+    table[607] = 0x0000000000000000
+    table[608] = 0x746A528800000000
+    table[609] = 0x0000000000000000
+    table[610] = 0x48C2739500000000
+    table[611] = 0x0000000000000000
+    table[612] = 0x5AF3107A40000000
+    table[613] = 0x0000000000000000
+    table[614] = 0x71AFD498D0000000
+    table[615] = 0x0000000000000000
+    table[616] = 0x470DE4DF82000000
+    table[617] = 0x0000000000000000
+    table[618] = 0x58D15E1762800000
+    table[619] = 0x0000000000000000
+    table[620] = 0x6F05B59D3B200000
+    table[621] = 0x0000000000000000
+    table[622] = 0x4563918244F40000
+    table[623] = 0x0000000000000000
+    table[624] = 0x56BC75E2D6310000
+    table[625] = 0x0000000000000000
+    table[626] = 0x6C6B935B8BBD4000
+    table[627] = 0x0000000000000000
+    table[628] = 0x43C33C1937564800
+    table[629] = 0x0000000000000000
+    table[630] = 0x54B40B1F852BDA00
+    table[631] = 0x0000000000000000
+    table[632] = 0x69E10DE76676D080
+    table[633] = 0x0000000000000000
+    table[634] = 0x422CA8B0A00A4250
+    table[635] = 0x0000000000000000
+    table[636] = 0x52B7D2DCC80CD2E4
+    table[637] = 0x0000000000000000
+    table[638] = 0x6765C793FA10079D
+    table[639] = 0x0000000000000000
+    table[640] = 0x409F9CBC7C4A04C2
+    table[641] = 0x2000000000000000
+    table[642] = 0x50C783EB9B5C85F2
+    table[643] = 0xA800000000000000
+    table[644] = 0x64F964E68233A76F
+    table[645] = 0x5200000000000000
+    table[646] = 0x7E37BE2022C0914B
+    table[647] = 0x2680000000000000
+    table[648] = 0x4EE2D6D415B85ACE
+    table[649] = 0xF810000000000000
+    table[650] = 0x629B8C891B267182
+    table[651] = 0xB614000000000000
+    table[652] = 0x7B426FAB61F00DE3
+    table[653] = 0x6399000000000000
+    table[654] = 0x4D0985CB1D3608AE
+    table[655] = 0x1E3FA00000000000
+    table[656] = 0x604BE73DE4838AD9
+    table[657] = 0xA5CF880000000000
+    table[658] = 0x785EE10D5DA46D90
+    table[659] = 0x0F436A0000000000
+    table[660] = 0x4B3B4CA85A86C47A
+    table[661] = 0x098A224000000000
+    table[662] = 0x5E0A1FD271287598
+    table[663] = 0x8BECAAD000000001
+    table[664] = 0x758CA7C70D7292FE
+    table[665] = 0xAEE7D58400000001
+    table[666] = 0x4977E8DC68679BDF
+    table[667] = 0x2D50E57280000001
+    table[668] = 0x5BD5E313828182D6
+    table[669] = 0xF8A51ECF20000001
+    table[670] = 0x72CB5BD86321E38C
+    table[671] = 0xB6CE6682E8000001
+    table[672] = 0x47BF19673DF52E37
+    table[673] = 0xF2410011D1000001
+    table[674] = 0x59AEDFC10D7279C5
+    table[675] = 0xEED1401645400001
+    table[676] = 0x701A97B150CF1837
+    table[677] = 0x6A85901BD6900001
+    table[678] = 0x46109ECED2816F22
+    table[679] = 0xA2937A11661A0001
+    table[680] = 0x5794C6828721CAEB
+    table[681] = 0x4B385895BFA08001
+    table[682] = 0x6D79F82328EA3DA6
+    table[683] = 0x1E066EBB2F88A001
+    table[684] = 0x446C3B15F9926687
+    table[685] = 0xD2C40534FDB56401
+    table[686] = 0x558749DB77F70029
+    table[687] = 0xC77506823D22BD01
+    table[688] = 0x6AE91C5255F4C034
+    table[689] = 0x39524822CC6B6C41
+    table[690] = 0x42D1B1B375B8F820
+    table[691] = 0xA3D36D15BFC323A9
+    table[692] = 0x53861E2053273628
+    table[693] = 0xCCC8485B2FB3EC93
+    table[694] = 0x6867A5A867F103B2
+    table[695] = 0xFFFA5A71FBA0E7B7
+    table[696] = 0x4140C78940F6A24F
+    table[697] = 0xDFFC78873D4490D3
+    table[698] = 0x5190F96B91344AE3
+    table[699] = 0xD7FB96A90C95B507
+    table[700] = 0x65F537C675815D9C
+    table[701] = 0xCDFA7C534FBB2249
+    table[702] = 0x7F7285B812E1B504
+    table[703] = 0x01791B6823A9EADB
+    table[704] = 0x4FA793930BCD1122
+    table[705] = 0x80EBB121164A32C9
+    table[706] = 0x63917877CEC0556B
+    table[707] = 0x21269D695BDCBF7B
+    table[708] = 0x7C75D695C2706AC5
+    table[709] = 0xE97044C3B2D3EF5A
+    table[710] = 0x4DC9A61D998642BB
+    table[711] = 0xB1E62AFA4FC47598
+    table[712] = 0x613C0FA4FFE7D36A
+    table[713] = 0x9E5FB5B8E3B592FE
+    table[714] = 0x798B138E3FE1C845
+    table[715] = 0x45F7A3271CA2F7BE
+    table[716] = 0x4BF6EC38E7ED1D2B
+    table[717] = 0x4BBAC5F871E5DAD7
+    table[718] = 0x5EF4A74721E86476
+    table[719] = 0x1EA977768E5F518C
+    table[720] = 0x76B1D118EA627D93
+    table[721] = 0xA653D55431F725EF
+    table[722] = 0x4A2F22AF927D8E7C
+    table[723] = 0x47F465549F3A77B6
+    table[724] = 0x5CBAEB5B771CF21B
+    table[725] = 0x59F17EA9C70915A3
+    table[726] = 0x73E9A63254E42EA2
+    table[727] = 0x306DDE5438CB5B0C
+    table[728] = 0x487207DF750E9D25
+    table[729] = 0x5E44AAF4A37F18E7
+    table[730] = 0x5A8E89D75252446E
+    table[731] = 0xB5D5D5B1CC5EDF21
+    table[732] = 0x71322C4D26E6D58A
+    table[733] = 0x634B4B1E3F7696E9
+    table[734] = 0x46BF5BB038504576
+    table[735] = 0x7E0F0EF2E7AA1E52
+    table[736] = 0x586F329C466456D4
+    table[737] = 0x1D92D2AFA194A5E6
+    table[738] = 0x6E8AFF4357FD6C89
+    table[739] = 0x24F7875B89F9CF60
+    table[740] = 0x4516DF8A16FE63D5
+    table[741] = 0xB71AB499363C219C
+    table[742] = 0x565C976C9CBDFCCB
+    table[743] = 0x24E161BF83CB2A03
+    table[744] = 0x6BF3BD47C3ED7BFD
+    table[745] = 0xEE19BA2F64BDF484
+    table[746] = 0x4378564CDA746D7E
+    table[747] = 0xB4D0145D9EF6B8D2
+    table[748] = 0x54566BE0111188DE
+    table[749] = 0x6204197506B46707
+    table[750] = 0x696C06D81555EB15
+    table[751] = 0xFA851FD2486180C9
+    table[752] = 0x41E384470D55B2ED
+    table[753] = 0xBC9333E36D3CF07E
+    table[754] = 0x525C6558D0AB1FA9
+    table[755] = 0x2BB800DC488C2C9D
+    table[756] = 0x66F37EAF04D5E793
+    table[757] = 0x76A601135AAF37C4
+    table[758] = 0x40582F2D6305B0BC
+    table[759] = 0x2A27C0AC18AD82DB
+    table[760] = 0x506E3AF8BBC71CEB
+    table[761] = 0x34B1B0D71ED8E391
+    table[762] = 0x6489C9B6EAB8E426
+    table[763] = 0x01DE1D0CE68F1C75
+    table[764] = 0x7DAC3C24A5671D2F
+    table[765] = 0x8255A4502032E392
+    table[766] = 0x4E8BA596E760723D
+    table[767] = 0xB17586B2141FCE3C
+    table[768] = 0x622E8EFCA1388ECD
+    table[769] = 0x1DD2E85E9927C1CB
+    table[770] = 0x7ABA32BBC986B280
+    table[771] = 0x6547A2763F71B23D
+    table[772] = 0x4CB45FB55DF42F90
+    table[773] = 0x3F4CC589E7A70F66
+    table[774] = 0x5FE177A2B5713B74
+    table[775] = 0x4F1FF6EC6190D340
+    table[776] = 0x77D9D58B62CD8A51
+    table[777] = 0x62E7F4A779F50810
+    table[778] = 0x4AE825771DC07672
+    table[779] = 0xDDD0F8E8AC39250A
+    table[780] = 0x5DA22ED4E530940F
+    table[781] = 0x95453722D7476E4C
+    table[782] = 0x750ABA8A1E7CB913
+    table[783] = 0x7A9684EB8D1949DF
+    table[784] = 0x4926B496530DF3AC
+    table[785] = 0x2C9E1313382FCE2C
+    table[786] = 0x5B7061BBE7D17097
+    table[787] = 0x37C597D8063BC1B7
+    table[788] = 0x724C7A2AE1C5CCBD
+    table[789] = 0x05B6FDCE07CAB224
+    table[790] = 0x476FCC5ACD1B9FF6
+    table[791] = 0x23925EA0C4DEAF57
+    table[792] = 0x594BBF71806287F3
+    table[793] = 0xAC76F648F6165B2C
+    table[794] = 0x6F9EAF4DE07B29F0
+    table[795] = 0x9794B3DB339BF1F7
+    table[796] = 0x45C32D90AC4CFA36
+    table[797] = 0x5EBCF0690041773B
+    table[798] = 0x5733F8F4D76038C3
+    table[799] = 0xF66C2C834051D509
+    table[800] = 0x6D00F7320D3846F4
+    table[801] = 0xF40737A410664A4B
+    table[802] = 0x44209A7F48432C59
+    table[803] = 0x188482C68A3FEE6F
+    table[804] = 0x5528C11F1A53F76F
+    table[805] = 0x5EA5A3782CCFEA0B
+    table[806] = 0x6A72F166E0E8F54B
+    table[807] = 0x364F0C563803E48E
+    table[808] = 0x4287D6E04C91994F
+    table[809] = 0x01F167B5E3026ED9
+    table[810] = 0x5329CC985FB5FFA2
+    table[811] = 0xC26DC1A35BC30A8F
+    table[812] = 0x67F43FBE77A37F8B
+    table[813] = 0x7309320C32B3CD32
+    table[814] = 0x40F8A7D70AC62FB7
+    table[815] = 0x27E5BF479FB06040
+    table[816] = 0x5136D1CCCD77BBA4
+    table[817] = 0xF1DF2F19879C784F
+    table[818] = 0x6584864000D5AA8E
+    table[819] = 0x2E56FADFE9839663
+    table[820] = 0x7EE5A7D0010B1531
+    table[821] = 0xB9ECB997E3E47BFC
+    table[822] = 0x4F4F88E200A6ED3F
+    table[823] = 0x1433F3FEEE6ECD7E
+    table[824] = 0x63236B1A80D0A88E
+    table[825] = 0xD940F0FEAA0A80DD
+    table[826] = 0x7BEC45E12104D2B2
+    table[827] = 0x8F912D3E548D2114
+    table[828] = 0x4D73ABACB4A303AF
+    table[829] = 0x99BABC46F4D834AD
+    table[830] = 0x60D09697E1CBC49B
+    table[831] = 0x80296B58B20E41D8
+    table[832] = 0x7904BC3DDA3EB5C2
+    table[833] = 0x6033C62EDE91D24E
+    table[834] = 0x4BA2F5A6A8673199
+    table[835] = 0x7C205BDD4B1B2371
+    table[836] = 0x5E8BB3105280FDFF
+    table[837] = 0xDB2872D49DE1EC4D
+    table[838] = 0x762E9FD467213D7F
+    table[839] = 0xD1F28F89C55A6760
+    table[840] = 0x49DD23E4C074C66F
+    table[841] = 0xE33799B61B58809C
+    table[842] = 0x5C546CDDF091F80B
+    table[843] = 0xDC058023A22EA0C3
+    table[844] = 0x736988156CB6760E
+    table[845] = 0xD306E02C8ABA48F3
+    table[846] = 0x4821F50D63F209C9
+    table[847] = 0x43E44C1BD6B46D98
+    table[848] = 0x5A2A7250BCEE8C3B
+    table[849] = 0x94DD5F22CC6188FE
+    table[850] = 0x70B50EE4EC2A2F4A
+    table[851] = 0x7A14B6EB7F79EB3E
+    table[852] = 0x4671294F139A5D8E
+    table[853] = 0x8C4CF2532FAC3307
+    table[854] = 0x580D73A2D880F4F2
+    table[855] = 0x2F602EE7FB973FC8
+    table[856] = 0x6E10D08B8EA1322E
+    table[857] = 0xBB383AA1FA7D0FBA
+    table[858] = 0x44CA82573924BF5D
+    table[859] = 0x350324A53C8E29D5
+    table[860] = 0x55FD22ED076DEF34
+    table[861] = 0x8243EDCE8BB1B44A
+    table[862] = 0x6B7C6BA849496B01
+    table[863] = 0xA2D4E9422E9E215C
+    table[864] = 0x432DC3492DCDE2E1
+    table[865] = 0x05C511C95D22D4DA
+    table[866] = 0x53F9341B79415B99
+    table[867] = 0x4736563BB46B8A10
+    table[868] = 0x68F781225791B27F
+    table[869] = 0x9903EBCAA1866C94
+    table[870] = 0x419AB0B576BB0F8F
+    table[871] = 0xBFA2735EA4F403DD
+    table[872] = 0x52015CE2D469D373
+    table[873] = 0xAF8B10364E3104D4
+    table[874] = 0x6681B41B89844850
+    table[875] = 0x9B6DD443E1BD4608
+    table[876] = 0x4011109135F2AD32
+    table[877] = 0x6124A4AA6D164BC5
+    table[878] = 0x501554B5836F587E
+    table[879] = 0xF96DCDD5085BDEB7
+    table[880] = 0x641AA9E2E44B2E9E
+    table[881] = 0xB7C9414A4A72D664
+    table[882] = 0x7D21545B9D5DFA46
+    table[883] = 0x65BB919CDD0F8BFD
+    table[884] = 0x4E34D4B9425ABC6B
+    table[885] = 0xFF953B020A29B77E
+    table[886] = 0x61C209E792F16B86
+    table[887] = 0xFF7A89C28CB4255E
+    table[888] = 0x7A328C6177ADC668
+    table[889] = 0xBF592C332FE12EB5
+    table[890] = 0x4C5F97BCEACC9C01
+    table[891] = 0x7797BB9FFDECBD31
+    table[892] = 0x5F777DAC257FC301
+    table[893] = 0xD57DAA87FD67EC7E
+    table[894] = 0x77555D172EDFB3C2
+    table[895] = 0x4ADD1529FCC1E79D
+    table[896] = 0x4A955A2E7D4BD059
+    table[897] = 0x6ECA2D3A3DF930C2
+    table[898] = 0x5D3AB0BA1C9EC46F
+    table[899] = 0xCA7CB888CD777CF3
+    table[900] = 0x74895CE8A3C6758B
+    table[901] = 0xBD1BE6AB00D55C2F
+    table[902] = 0x48D5DA11665C0977
+    table[903] = 0x5631702AE085599E
+    table[904] = 0x5B0B5095BFF30BD5
+    table[905] = 0x2BBDCC3598A6B005
+    table[906] = 0x71CE24BB2FEFCECA
+    table[907] = 0x76AD3F42FED05C06
+    table[908] = 0x4720D6F4FDF5E13E
+    table[909] = 0x8A2C4789DF423984
+    table[910] = 0x58E90CB23D73598E
+    table[911] = 0x2CB7596C5712C7E5
+    table[912] = 0x6F234FDECCD02FF1
+    table[913] = 0xB7E52FC76CD779DE
+    table[914] = 0x457611EB40021DF7
+    table[915] = 0x12EF3DDCA406AC2B
+    table[916] = 0x56D396661002A574
+    table[917] = 0xD7AB0D53CD085736
+    table[918] = 0x6C887BFF94034ED2
+    table[919] = 0x0D95D0A8C04A6D03
+    table[920] = 0x43D54D7FBC821143
+    table[921] = 0x487DA269782E8422
+    table[922] = 0x54CAA0DFABA29594
+    table[923] = 0x1A9D0B03D63A252A
+    table[924] = 0x69FD4917968B3AF9
+    table[925] = 0x21444DC4CBC8AE75
+    table[926] = 0x423E4DAEBE1704DB
+    table[927] = 0xB4CAB09AFF5D6D09
+    table[928] = 0x52CDE11A6D9CC612
+    table[929] = 0xA1FD5CC1BF34C84B
+    table[930] = 0x678159610903F797
+    table[931] = 0x4A7CB3F22F01FA5E
+    table[932] = 0x40B0D7DCA5A27ABE
+    table[933] = 0x8E8DF0775D613C7B
+    table[934] = 0x50DD0DD3CF0B196E
+    table[935] = 0x32316C9534B98B9A
+    table[936] = 0x65145148C2CDDFC9
+    table[937] = 0xBEBDC7BA81E7EE80
+    table[938] = 0x7E59659AF38157BC
+    table[939] = 0x2E6D39A92261EA20
+    table[940] = 0x4EF7DF80D830D6D5
+    table[941] = 0x9D044409B57D3254
+    table[942] = 0x62B5D7610E3D0C8B
+    table[943] = 0x0445550C22DC7EE9
+    table[944] = 0x7B634D3951CC4FAD
+    table[945] = 0xC556AA4F2B939EA3
+    table[946] = 0x4D1E1043D31FB1CC
+    table[947] = 0x9B562A717B3C4326
+    table[948] = 0x60659454C7E79E3F
+    table[949] = 0xC22BB50DDA0B53EF
+    table[950] = 0x787EF969F9E185CF
+    table[951] = 0xB2B6A251508E28EB
+    table[952] = 0x4B4F5BE23C2CF3A1
+    table[953] = 0xCFB22572D258D993
+    table[954] = 0x5E2332DACB38308A
+    table[955] = 0x439EAECF86EF0FF8
+    table[956] = 0x75ABFF917E063CAC
+    table[957] = 0xD4865A8368AAD3F6
+    table[958] = 0x498B7FBAEEC3E5EC
+    table[959] = 0x04D3F892216AC47A
+    table[960] = 0x5BEE5FA9AA74DF67
+    table[961] = 0x0608F6B6A9C57598
+    table[962] = 0x72E9F79415121740
+    table[963] = 0xC78B34645436D2FE
+    table[964] = 0x47D23ABC8D2B4E88
+    table[965] = 0x7CB700BEB4A243DF
+    table[966] = 0x59C6C96BB076222A
+    table[967] = 0x9BE4C0EE61CAD4D7
+    table[968] = 0x70387BC69C93AAB5
+    table[969] = 0x42DDF129FA3D8A0C
+    table[970] = 0x46234D5C21DC4AB1
+    table[971] = 0x49CAB6BA3C667648
+    table[972] = 0x57AC20B32A535D5D
+    table[973] = 0x9C3D6468CB8013DA
+    table[974] = 0x6D9728DFF4E834B5
+    table[975] = 0x034CBD82FE6018D0
+    table[976] = 0x447E798BF91120F1
+    table[977] = 0x220FF671DEFC0F82
+    table[978] = 0x559E17EEF755692D
+    table[979] = 0x6A93F40E56BB1362
+    table[980] = 0x6B059DEAB52AC378
+    table[981] = 0xC538F111EC69D83B
+    table[982] = 0x42E382B2B13ABA2B
+    table[983] = 0x7B4396AB33C22725
+    table[984] = 0x539C635F5D8968B6
+    table[985] = 0x5A147C5600B2B0EE
+    table[986] = 0x68837C3734EBC2E3
+    table[987] = 0xF0999B6B80DF5D2A
+    table[988] = 0x41522DA2811359CE
+    table[989] = 0x76600123308B9A3A
+    table[990] = 0x51A6B90B21583042
+    table[991] = 0x13F8016BFCAE80C9
+    table[992] = 0x6610674DE9AE3C52
+    table[993] = 0x98F601C6FBDA20FB
+    table[994] = 0x7F9481216419CB67
+    table[995] = 0x3F338238BAD0A939
+    table[996] = 0x4FBCD0B4DE901F20
+    table[997] = 0x8780316374C269C4
+    table[998] = 0x63AC04E2163426E8
+    table[999] = 0xA9603DBC51F30435
+    table[1000] = 0x7C97061A9BC130A2
+    table[1001] = 0xD3B84D2B666FC542
+    table[1002] = 0x4DDE63D0A158BE65
+    table[1003] = 0xC453303B2005DB49
+    table[1004] = 0x6155FCC4C9AEEDFF
+    table[1005] = 0x3567FC49E807521B
+    table[1006] = 0x79AB7BF5FC1AA97F
+    table[1007] = 0x02C1FB5C620926A2
+    table[1008] = 0x4C0B2D79BD90A9EF
+    table[1009] = 0x61B93D19BD45B826
+    table[1010] = 0x5F0DF8D82CF4D46B
+    table[1011] = 0x3A278C602C97262F
+    table[1012] = 0x76D1770E38320986
+    table[1013] = 0x08B16F7837BCEFBA
+    table[1014] = 0x4A42EA68E31F45F3
+    table[1015] = 0xC56EE5AB22D615D5
+    table[1016] = 0x5CD3A5031BE71770
+    table[1017] = 0xB6CA9F15EB8B9B4A
+    table[1018] = 0x74088E43E2E0DD4C
+    table[1019] = 0xE47D46DB666E821C
+    table[1020] = 0x488558EA6DCC8A50
+    table[1021] = 0x0ECE4C4920051152
+    table[1022] = 0x5AA6AF25093FACE4
+    table[1023] = 0x1281DF5B680655A6
+    table[1024] = 0x71505AEE4B8F981D
+    table[1025] = 0x172257324207EB0F
+    table[1026] = 0x46D238D4EF39BF12
+    table[1027] = 0x2E75767F6944F2EA
+    table[1028] = 0x5886C70A2B082ED6
+    table[1029] = 0xBA12D41F43962FA4
+    table[1030] = 0x6EA878CCB5CA3A8C
+    table[1031] = 0x68978927147BBB8D
+    table[1032] = 0x45294B7FF19E6497
+    table[1033] = 0xC15EB5B86CCD5538
+    table[1034] = 0x56739E5FEE05FDBD
+    table[1035] = 0xB1B663268800AA86
+    table[1036] = 0x6C1085F7E9877D2D
+    table[1037] = 0x1E23FBF02A00D528
+    table[1038] = 0x438A53BAF1F4AE3C
+    table[1039] = 0x32D67D761A408539
+    table[1040] = 0x546CE8A9AE71D9CB
+    table[1041] = 0x3F8C1CD3A0D0A687
+    table[1042] = 0x698822D41A0E503E
+    table[1043] = 0x0F6F24088904D029
+    table[1044] = 0x41F515C49048F226
+    table[1045] = 0xC9A5768555A3021A
+    table[1046] = 0x52725B35B45B2EB0
+    table[1047] = 0x7C0ED426AB0BC2A0
+    table[1048] = 0x670EF2032171FA5C
+    table[1049] = 0x9B12893055CEB348
+    table[1050] = 0x40695741F4E73C79
+    table[1051] = 0xE0EB95BE35A1300D
+    table[1052] = 0x5083AD1272210B98
+    table[1053] = 0x59267B2DC3097C10
+    table[1054] = 0x64A498570EA94E7E
+    table[1055] = 0x6F7019F933CBDB14
+    table[1056] = 0x7DCDBE6CD253A21E
+    table[1057] = 0x0B4C207780BED1D9
+    table[1058] = 0x4EA0970403744552
+    table[1059] = 0xC70F944AB0774328
+    table[1060] = 0x6248BCC5045156A7
+    table[1061] = 0x78D3795D5C9513F2
+    table[1062] = 0x7ADAEBF64565AC51
+    table[1063] = 0x570857B4B3BA58EE
+    table[1064] = 0x4CC8D379EB5F8BB2
+    table[1065] = 0xD66536D0F0547795
+    table[1066] = 0x5FFB085866376E9F
+    table[1067] = 0x8BFE84852C69957A
+    table[1068] = 0x77F9CA6E7FC54A47
+    table[1069] = 0x6EFE25A67783FAD9
+    table[1070] = 0x4AFC1E850FDB4E6C
+    table[1071] = 0xA55ED7880AB27CC8
+    table[1072] = 0x5DBB262653D22207
+    table[1073] = 0xCEB68D6A0D5F1BF9
+    table[1074] = 0x7529EFAFE8C6AA89
+    table[1075] = 0xC26430C490B6E2F7
+    table[1076] = 0x493A35CDF17C2A96
+    table[1077] = 0x197E9E7ADA724DDB
+    table[1078] = 0x5B88C3416DDB353B
+    table[1079] = 0x9FDE4619910EE151
+    table[1080] = 0x726AF411C952028A
+    table[1081] = 0x87D5D79FF55299A6
+    table[1082] = 0x4782D88B1DD34196
+    table[1083] = 0x94E5A6C3F953A008
+    table[1084] = 0x59638EADE54811FC
+    table[1085] = 0x3A1F1074F7A8880A
+    table[1086] = 0x6FBC72595E9A167B
+    table[1087] = 0x48A6D4923592AA0C
+    table[1088] = 0x45D5C777DB204E0D
+    table[1089] = 0x0D6844DB617BAA48
+    table[1090] = 0x574B3955D1E86190
+    table[1091] = 0x50C2561239DA94D9
+    table[1092] = 0x6D1E07AB466279F4
+    table[1093] = 0x64F2EB96C8513A10
+    table[1094] = 0x4432C4CB0BFD8C38
+    table[1095] = 0xBF17D33E3D32C44A
+    table[1096] = 0x553F75FDCEFCEF46
+    table[1097] = 0xEEDDC80DCC7F755C
+    table[1098] = 0x6A8F537D42BC2B18
+    table[1099] = 0xAA953A113F9F52B3
+    table[1100] = 0x4299942E49B59AEF
+    table[1101] = 0x6A9D444AC7C393B0
+    table[1102] = 0x533FF939DC2301AB
+    table[1103] = 0x4544955D79B4789C
+    table[1104] = 0x680FF788532BC216
+    table[1105] = 0x1695BAB4D82196C3
+    table[1106] = 0x4109FAB533FB594D
+    table[1107] = 0xCE1D94B10714FE3A
+    table[1108] = 0x514C796280FA2FA1
+    table[1109] = 0x41A4F9DD48DA3DC8
+    table[1110] = 0x659F97BB2138BB89
+    table[1111] = 0x920E38549B10CD3A
+    table[1112] = 0x7F077DA9E986EA6B
+    table[1113] = 0xF691C669C1D50089
+    table[1114] = 0x4F64AE8A31F45283
+    table[1115] = 0x7A1B1C0219252056
+    table[1116] = 0x633DDA2CBE716724
+    table[1117] = 0x58A1E3029F6E686B
+    table[1118] = 0x7C0D50B7EE0DC0ED
+    table[1119] = 0x6ECA5BC3474A0286
+    table[1120] = 0x4D885272F4C89894
+    table[1121] = 0x653E795A0C8E4194
+    table[1122] = 0x60EA670FB1FABEB9
+    table[1123] = 0x7E8E17B08FB1D1F9
+    table[1124] = 0x792500D39E796E67
+    table[1125] = 0xDE319D9CB39E4677
+    table[1126] = 0x4BB72084430BE500
+    table[1127] = 0xEADF0281F042EC0A
+    table[1128] = 0x5EA4E8A553CEDE41
+    table[1129] = 0x2596C3226C53A70D
+    table[1130] = 0x764E22CEA8C295D1
+    table[1131] = 0x6EFC73EB076890D0
+    table[1132] = 0x49F0D5C129799DA2
+    table[1133] = 0xE55DC872E4A15A82
+    table[1134] = 0x5C6D0B3173D8050B
+    table[1135] = 0x9EB53A8F9DC9B122
+    table[1136] = 0x73884DFDD0CE064E
+    table[1137] = 0x86628933853C1D6B
+    table[1138] = 0x483530BEA280C3F1
+    table[1139] = 0x13FD95C033459263
+    table[1140] = 0x5A427CEE4B20F4ED
+    table[1141] = 0x58FCFB304016F6FC
+    table[1142] = 0x70D31C29DDE93228
+    table[1143] = 0xAF3C39FC501CB4BA
+    table[1144] = 0x4683F19A2AB1BF59
+    table[1145] = 0x6D85A43DB211F0F5
+    table[1146] = 0x5824EE00B55E2F2F
+    table[1147] = 0xC8E70D4D1E966D32
+    table[1148] = 0x6E2E2980E2B5BAFB
+    table[1149] = 0xBB20D0A0663C087E
+    table[1150] = 0x44DCD9F08DB194DD
+    table[1151] = 0x54F482643FE5854F
+    table[1152] = 0x5614106CB11DFA14
+    table[1153] = 0xAA31A2FD4FDEE6A3
+    table[1154] = 0x6B991487DD657899
+    table[1155] = 0xD4BE0BBCA3D6A04B
+    table[1156] = 0x433FACD4EA5F6B60
+    table[1157] = 0x24F6C755E666242F
+    table[1158] = 0x540F980A24F74638
+    table[1159] = 0x2E34792B5FFFAD3B
+    table[1160] = 0x69137E0CAE3517C6
+    table[1161] = 0x39C1977637FF9889
+    table[1162] = 0x41AC2EC7ECE12EDB
+    table[1163] = 0xE418FEA9E2FFBF56
+    table[1164] = 0x52173A79E8197A92
+    table[1165] = 0xDD1F3E545BBFAF2B
+    table[1166] = 0x669D0918621FD937
+    table[1167] = 0x94670DE972AF9AF6
+    table[1168] = 0x402225AF3D53E7C2
+    table[1169] = 0xBCC068B1E7ADC0DA
+    table[1170] = 0x502AAF1B0CA8E1B3
+    table[1171] = 0x6BF082DE61993110
+    table[1172] = 0x64355AE1CFD31A20
+    table[1173] = 0x46ECA395F9FF7D54
+    table[1174] = 0x7D42B19A43C7E0A8
+    table[1175] = 0x58A7CC7B787F5CA9
+    table[1176] = 0x4E49AF006A5CEC69
+    table[1177] = 0x3768DFCD2B4F99EA
+    table[1178] = 0x61DC1AC084F42783
+    table[1179] = 0x854317C076238065
+    table[1180] = 0x7A532170A6313164
+    table[1181] = 0x6693DDB093AC607E
+    table[1182] = 0x4C73F4E667DEBEDE
+    table[1183] = 0xC01C6A8E5C4BBC4F
+    table[1184] = 0x5F90F22001D66E96
+    table[1185] = 0x70238531F35EAB62
+    table[1186] = 0x77752EA8024C0A3C
+    table[1187] = 0x0C2C667E7036563B
+    table[1188] = 0x4AA93D29016F8665
+    table[1189] = 0x879BC00F0621F5E5
+    table[1190] = 0x5D538C7341CB67FE
+    table[1191] = 0xE982B012C7AA735E
+    table[1192] = 0x74A86F90123E41FE
+    table[1193] = 0xA3E35C1779951035
+    table[1194] = 0x48E945BA0B66E93F
+    table[1195] = 0x266E198EABFD2A21
+    table[1196] = 0x5B2397288E40A38E
+    table[1197] = 0xF0099FF256FC74AA
+    table[1198] = 0x71EC7CF2B1D0CC72
+    table[1199] = 0xAC0C07EEECBB91D4
+    table[1200] = 0x4733CE17AF227FC7
+    table[1201] = 0xAB8784F553F53B25
+    table[1202] = 0x5900C19D9AEB1FB9
+    table[1203] = 0x96696632A8F289EE
+    table[1204] = 0x6F40F20501A5E7A7
+    table[1205] = 0xFC03BFBF532F2C69
+    table[1206] = 0x458897432107B0C8
+    table[1207] = 0xFD8257D793FD7BC2
+    table[1208] = 0x56EABD13E9499CFB
+    table[1209] = 0x3CE2EDCD78FCDAB2
+    table[1210] = 0x6CA56C58E39C043A
+    table[1211] = 0x0C1BA940D73C115F
+    table[1212] = 0x43E763B78E4182A4
+    table[1213] = 0x479149C886858ADB
+    table[1214] = 0x54E13CA571D1E34D
+    table[1215] = 0x59759C3AA826ED92
+    table[1216] = 0x6A198BCECE465C20
+    table[1217] = 0xAFD303495230A8F6
+    table[1218] = 0x424FF76140EBF994
+    table[1219] = 0x6DE3E20DD35E699A
+    table[1220] = 0x52E3F5399126F7F9
+    table[1221] = 0x895CDA9148360401
+    table[1222] = 0x679CF287F570B5F7
+    table[1223] = 0xEBB411359A438501
+    table[1224] = 0x40C21794F96671BA
+    table[1225] = 0xF3508AC1806A3321
+    table[1226] = 0x50F29D7A37C00E29
+    table[1227] = 0xB024AD71E084BFE9
+    table[1228] = 0x652F44D8C5B011B4
+    table[1229] = 0x1C2DD8CE58A5EFE3
+    table[1230] = 0x7E7B160EF71C1621
+    table[1231] = 0x23394F01EECF6BDB
+    table[1232] = 0x4F0CEDC95A718DD4
+    table[1233] = 0xB603D1613541A369
 
 
 @always_inline
-def _multiply(a: _DiyFp, b: _DiyFp) -> _DiyFp:
-    """`a * b`, keeping the top 64 bits and rounding to nearest."""
-    var product = UInt128(a.f) * UInt128(b.f)
-    var high = UInt64(product >> 64)
-    var low = UInt64(product & UInt128(UInt64.max))
-    # Round half up on the discarded half.
-    high += low >> 63
-    return _DiyFp(high, a.e + b.e + 64)
+def _floor_log10_pow2(e: Int) -> Int:
+    return (e * 315653) >> 20
 
 
 @always_inline
-def _normalize(value: _DiyFp) -> _DiyFp:
-    """Shift the significand until its top bit is set."""
-    var shift = Int(count_leading_zeros(value.f))
-    return _DiyFp(value.f << UInt64(shift), value.e - shift)
+def _floor_log10_pow2_minus_log10_4_over_3(e: Int) -> Int:
+    return (e * 315653 - 131072) >> 20
 
 
 @always_inline
-def _boundaries(value: Float64) -> Tuple[_DiyFp, _DiyFp, _DiyFp]:
-    """The value and the midpoints to its two neighbours.
+def _floor_log2_pow10(e: Int) -> Int:
+    return (e * 1741647) >> 19
 
-    Any decimal strictly inside (`minus`, `plus`) reads back as
-    `value`, which is the interval the digit generator has to land in.
+
+@always_inline
+def _rop(g1: UInt64, g0: UInt64, cp: UInt64) -> UInt64:
+    """Rounded-to-odd product `cp * g / 2^127` for 127-bit `g = (g1, g0)`."""
+    var x1 = (UInt128(g0) * UInt128(cp)) >> 64
+    var y = UInt128(g1) * UInt128(cp) + x1
+    var hi = UInt64(y >> 63)
+    var sticky = UInt64(1) if (y & ((UInt128(1) << 63) - 1)) != 0 else UInt64(0)
+    return hi | sticky
+
+
+@always_inline
+def _strip_trailing_zeros(var sig: UInt64, var exp: Int) -> Tuple[UInt64, Int]:
+    """Remove trailing decimal zeros from `sig`, adjusting `exp`."""
+    var q = sig // 10
+    if q * 10 != sig:
+        return (sig, exp)
+    sig = q
+    exp += 1
+    if sig % 100_000_000 == 0:
+        sig //= 100_000_000
+        exp += 8
+    if sig % 10_000 == 0:
+        sig //= 10_000
+        exp += 4
+    if sig % 100 == 0:
+        sig //= 100
+        exp += 2
+    q = sig // 10
+    if q * 10 == sig:
+        sig = q
+        exp += 1
+    return (sig, exp)
+
+
+@always_inline
+def to_decimal(value: Float64) -> Tuple[UInt64, Int]:
+    """Exact shortest round-trip `(significand, exponent)` for finite `value > 0`.
+
+    The value equals `significand * 10**exponent`, with no trailing decimal
+    zeros in `significand` (at most 17 decimal digits).
     """
     var bits = bitcast[DType.uint64](value)
-    var biased_exponent = Int((bits & _EXPONENT_MASK) >> _SIGNIFICAND_BITS)
-    var significand = bits & _SIGNIFICAND_MASK
+    var raw_exp = Int((bits >> 52) & 0x7FF)
+    var raw_sig = bits & ((UInt64(1) << 52) - 1)
 
-    var w: _DiyFp
-    if biased_exponent == 0:
-        # Subnormal: no hidden bit, and the exponent is fixed.
-        w = _DiyFp(significand, 1 - _EXPONENT_BIAS)
+    var c: UInt64
+    var q: Int
+    var lower_closer: Bool
+    if raw_exp != 0:
+        c = (UInt64(1) << 52) | raw_sig
+        q = raw_exp - 1075
+        lower_closer = (raw_sig == 0) and (raw_exp > 1)
     else:
-        w = _DiyFp(significand + _HIDDEN_BIT, biased_exponent - _EXPONENT_BIAS)
+        c = raw_sig
+        q = -1074
+        lower_closer = False
 
-    var plus = _normalize(_DiyFp((w.f << 1) + 1, w.e - 1))
-
-    var minus: _DiyFp
-    if w.f == _HIDDEN_BIT and biased_exponent != 1:
-        # At a power of two the gap below is half the gap above.
-        minus = _DiyFp((w.f << 2) - 1, w.e - 2)
+    var out_incl = (c & 1) == 0
+    var cb = c << 2
+    var cbr = cb + 2
+    var cbl: UInt64
+    var k: Int
+    if lower_closer:
+        cbl = cb - 1
+        k = _floor_log10_pow2_minus_log10_4_over_3(q)
     else:
-        minus = _DiyFp((w.f << 1) - 1, w.e - 1)
-    minus = _DiyFp(minus.f << UInt64(minus.e - plus.e), plus.e)
+        cbl = cb - 2
+        k = _floor_log10_pow2(q)
 
-    return (_normalize(w), minus, plus)
+    var h = UInt64(q + _floor_log2_pow10(-k) + 1)
+    var tbl_idx = (-k - _K_MIN) * 2
+    ref tbl = global_constant[_G_TABLE]()
+    var g1 = tbl[tbl_idx]
+    var g0 = tbl[tbl_idx + 1]
 
+    var vb = _rop(g1, g0, cb << h)
+    var vbl = _rop(g1, g0, cbl << h)
+    var vbr = _rop(g1, g0, cbr << h)
 
-def _cached_power_for(exponent: Int) -> Tuple[_DiyFp, Int]:
-    """A cached power of ten that brings `exponent` into range.
+    var lower = vbl + (UInt64(0) if out_incl else UInt64(1))
+    var upper = vbr - (UInt64(0) if out_incl else UInt64(1))
 
-    Returns the power and its decimal exponent. The index arithmetic
-    is the standard one: estimate the decimal exponent from the binary
-    one by multiplying by log10(2), then round up to the next multiple
-    of eight, which is the table's step.
-    """
-    # Digit generation needs the scaled exponent to land in roughly
-    # [-59, -32]: high enough that the integer part fits 32 bits, low
-    # enough that `1 << -e` still fits 64. Solving that for the
-    # decimal exponent and rounding up to the table's step of eight is
-    # this arithmetic. The offset keeps the estimate positive across
-    # the whole range a `Float64` exponent can take, so the ceiling is
-    # a comparison against the truncation rather than a call.
-    var estimate = (
-        Float64(-60 - exponent) * 0.30102999566398114 - Float64(_POW10_MIN_K)
-    ) / Float64(_POW10_STEP)
-    var index = Int(estimate)
-    if estimate - Float64(index) > 0.0:
-        index += 1
-    var table_f = materialize[_POW10_SIGNIFICAND]()
-    var table_e = materialize[_POW10_EXPONENT]()
-    var decimal_exponent = _POW10_MIN_K + index * _POW10_STEP
-    return (_DiyFp(table_f[index], Int(table_e[index])), decimal_exponent)
+    var s = vb >> 2
+    if s >= 100:
+        var sp = s // 10
+        var sp10 = sp * 10
+        var up_in = (sp10 << 2) >= lower
+        var tp10 = sp10 + 10
+        var wp_in = (tp10 << 2) <= upper
+        if up_in != wp_in:
+            var chosen = sp if up_in else (sp + 1)
+            return _strip_trailing_zeros(chosen, k + 1)
+        # Neither `sp10` nor `sp10 + 10` fit, so `s` / `s + 1` cannot be a
+        # multiple of 10 -- return directly with zero trailing-zero checks.
+        var u_in = (s << 2) >= lower
+        var w_in = ((s + 1) << 2) <= upper
+        if u_in != w_in:
+            return (s if u_in else (s + 1), k)
+        var mid = (s << 2) + 2
+        if vb < mid or (vb == mid and (s & 1) == 0):
+            return (s, k)
+        return (s + 1, k)
 
-
-# ---------------------------------------------------------------------------
-# Digit generation
-# ---------------------------------------------------------------------------
-
-
-@always_inline
-def _decimal_length(value: UInt32) -> Int:
-    """How many decimal digits `value` needs.
-
-    Halving the range each time rather than walking down from ten, so
-    the answer costs four comparisons instead of up to ten.
-    """
-    if value >= 100000:
-        if value >= 10000000:
-            if value >= 1000000000:
-                return 10
-            if value >= 100000000:
-                return 9
-            return 8
-        if value >= 1000000:
-            return 7
-        return 6
-    if value >= 1000:
-        if value >= 10000:
-            return 5
-        return 4
-    if value >= 100:
-        return 3
-    if value >= 10:
-        return 2
-    return 1
-
-
-@always_inline
-def _round_weed(
-    mut digits: Array[UInt8, 24],
-    length: Int,
-    delta: UInt64,
-    var rest: UInt64,
-    ten_kappa: UInt64,
-    weight: UInt64,
-):
-    """Nudge the last digit toward the value when that stays in range.
-
-    Grisu2 stops as soon as the remaining uncertainty is smaller than
-    the interval, which can leave the last digit one step further from
-    the true value than it needs to be. Walking it back while the
-    result provably stays inside the interval is what makes the output
-    shortest more often.
-    """
-    while (
-        rest < weight
-        and delta - rest >= ten_kappa
-        and (
-            rest + ten_kappa < weight
-            or weight - rest > rest + ten_kappa - weight
-        )
-    ):
-        digits[length - 1] -= 1
-        rest += ten_kappa
-
-
-def _generate_digits(
-    w: _DiyFp,
-    minus: _DiyFp,
-    plus: _DiyFp,
-    mut digits: Array[UInt8, 24],
-) -> Tuple[Int, Int]:
-    """Emit digits of a value in (`minus`, `plus`). Returns (count, K).
-
-    The value is split at the binary point of the scaled
-    representation: the part above it is an integer that yields digits
-    by division, and the part below yields digits by repeated
-    multiplication. Generation stops the moment the accumulated
-    uncertainty is smaller than the interval, which is what guarantees
-    the digits read back as the original double.
-    """
-    var one = _DiyFp(UInt64(1) << UInt64(-plus.e), plus.e)
-    var integral = UInt32(plus.f >> UInt64(-one.e))
-    var fractional = plus.f & (one.f - 1)
-    var delta = plus.f - minus.f
-
-    var length = 0
-    var width = _decimal_length(integral)
-
-    # The divisor is a power of ten chosen by the digit count, so the
-    # loop is unrolled over the ten possible widths and every division
-    # is by a constant. Left as `pow10[kappa - 1]` the compiler has to
-    # emit a real 32-bit division per digit, which is an order of
-    # magnitude slower than the multiply-and-shift it generates for a
-    # literal. `width` cannot exceed ten, so at most ten of these arms
-    # are live and the first digit is never zero.
-    comptime for step in range(10, 0, -1):
-        if width >= step:
-            comptime divisor = UInt32(10) ** UInt32(step - 1)
-            var digit = integral // divisor
-            integral %= divisor
-            if digit != 0 or length != 0:
-                digits[length] = UInt8(0x30 + Int(digit))
-                length += 1
-            var remainder = (UInt64(integral) << UInt64(-one.e)) + fractional
-            if remainder <= delta:
-                _round_weed(
-                    digits,
-                    length,
-                    delta,
-                    remainder,
-                    UInt64(divisor) << UInt64(-one.e),
-                    plus.f - w.f,
-                )
-                return (length, step - 1)
-
-    var kappa = 0
-    # Ten to the number of steps taken, carried along rather than
-    # looked up on the way out: the exit needs it once, and reading it
-    # from a `comptime` array costs a copy of the whole array.
-    var power: UInt64 = 1
-
-    while True:
-        fractional *= 10
-        delta *= 10
-        power *= 10
-        var digit = fractional >> UInt64(-one.e)
-        if digit != 0 or length != 0:
-            digits[length] = UInt8(0x30 + Int(digit))
-            length += 1
-        fractional &= one.f - 1
-        kappa -= 1
-        if fractional < delta:
-            # Past nine steps the scale no longer fits sixty-four bits,
-            # and the weight it would carry is smaller than the
-            # remaining uncertainty anyway, so the nudge is skipped
-            # rather than guessed.
-            var weight: UInt64 = 0
-            if -kappa < 9:
-                weight = (plus.f - w.f) * power
-            _round_weed(digits, length, delta, fractional, one.f, weight)
-            return (length, kappa)
+    var u_in = (s << 2) >= lower
+    var w_in = ((s + 1) << 2) <= upper
+    var sig: UInt64
+    if u_in != w_in:
+        sig = s if u_in else (s + 1)
+    else:
+        var mid = (s << 2) + 2
+        if vb < mid or (vb == mid and (s & 1) == 0):
+            sig = s
+        else:
+            sig = s + 1
+    return _strip_trailing_zeros(sig, k)
 
 
 def shortest_digits(
     value: Float64, mut digits: Array[UInt8, 24]
 ) -> Tuple[Int, Int]:
-    """Decimal digits of a finite non-zero `value`, and its exponent.
+    """Decimal digits of a finite non-zero positive `value`, and its exponent.
 
-    The value equals `0.d1 d2 ... dn * 10**(K + n)` where `n` is the
-    returned count and `K` the returned exponent; equivalently, the
-    digit string read as an integer, times ten to the `K`.
-
-    Args:
-        value: A finite, non-zero, positive `Float64`.
-        digits: Filled with ASCII digits.
-
-    Returns:
-        The digit count and the decimal exponent `K`.
+    Retained for backward compatibility; hot-path writers call `to_decimal`
+    directly and emit two digits at a time.
     """
-    var bounds = _boundaries(value)
-    var w = bounds[0]
-    var minus = bounds[1]
-    var plus = bounds[2]
-
-    var cached = _cached_power_for(plus.e)
-    var scale = cached[0]
-    var scale_k = cached[1]
-
-    var scaled_w = _multiply(w, scale)
-    var scaled_minus = _multiply(minus, scale)
-    var scaled_plus = _multiply(plus, scale)
-
-    # Pull the interval in by one unit on each side so that a decimal
-    # landing exactly on a boundary is not accepted: the boundary
-    # belongs to the neighbouring double as often as to this one.
-    scaled_minus = _DiyFp(scaled_minus.f + 1, scaled_minus.e)
-    scaled_plus = _DiyFp(scaled_plus.f - 1, scaled_plus.e)
-
-    var generated = _generate_digits(
-        scaled_w, scaled_minus, scaled_plus, digits
-    )
-    return (generated[0], generated[1] - scale_k)
+    var dec = to_decimal(value)
+    var sig = dec[0]
+    var exp = dec[1]
+    var tmp = Array[UInt8, 24](uninitialized=True)
+    var n = 0
+    while sig > 0:
+        tmp[n] = UInt8(0x30 + Int(sig % 10))
+        sig //= 10
+        n += 1
+    for i in range(n):
+        digits[i] = tmp[n - 1 - i]
+    return (n, exp)
