@@ -2,7 +2,17 @@
 
 from std.testing import assert_equal, assert_true, assert_raises
 from std.collections import Optional, List, Dict
-from json import loads, Value, Null, JsonWriter
+from json import (
+    loads,
+    Value,
+    Null,
+    JsonWriter,
+    JsonRef,
+    JsonItemWriter,
+    JsonMappedSlice,
+    JsonIndexWriter,
+    JsonIndexedArray,
+)
 from json.reflection import (
     serialize_json,
     serialize_json_into,
@@ -1038,6 +1048,152 @@ def test_validated_raw_views() raises:
     print("  test_validated_raw_views passed")
 
 
+@fieldwise_init
+struct _ProjRating(Copyable, Movable):
+    var score: Float64
+    var votes: Int
+
+
+@fieldwise_init
+struct _ProjItem(Copyable, Movable):
+    var id: Int
+    var name: String
+    var price: Float64
+    var tags: List[String]
+    var rating: _ProjRating
+
+
+@fieldwise_init
+struct _ProjItemView[o1: ImmOrigin, o2: ImmOrigin, o3: ImmOrigin](Copyable):
+    var id: Int
+    var name: JsonStr[Self.o1]
+    var total: Float64
+    var tags: JsonSlice[String, Self.o2]
+    var rating: JsonRef[_ProjRating, Self.o3]
+
+
+@fieldwise_init
+struct _ProjItemWriter(Copyable, JsonItemWriter):
+    comptime Item = _ProjItem
+
+    var multiplier: Float64
+
+    def write_item(self, item: _ProjItem, mut w: JsonWriter) raises:
+        var view = _ProjItemView(
+            item.id,
+            JsonStr(item.name),
+            item.price * self.multiplier,
+            JsonSlice(item.tags),
+            JsonRef(item.rating),
+        )
+        serialize_json_into(w, view)
+
+
+@fieldwise_init
+struct _MappedEnvelope[o: ImmOrigin](Copyable):
+    var items: JsonMappedSlice[_ProjItemWriter, Self.o]
+    var count: Int
+
+
+@fieldwise_init
+struct _IndexedRowWriter[o: ImmOrigin](Copyable, JsonIndexWriter):
+    var rows: Pointer[List[_ProjItem], Self.o]
+    var multiplier: Float64
+
+    def write_at(self, index: Int, mut w: JsonWriter) raises:
+        ref item = self.rows[][index]
+        var view = _ProjItemView(
+            item.id,
+            JsonStr(item.name),
+            item.price * self.multiplier,
+            JsonSlice(item.tags),
+            JsonRef(item.rating),
+        )
+        serialize_json_into(w, view)
+
+
+@fieldwise_init
+struct _IndexedEnvelope[o: ImmOrigin](Copyable):
+    var items: JsonIndexedArray[_IndexedRowWriter[Self.o]]
+    var count: Int
+
+
+def test_projected_reflection_views() raises:
+    var items = List[_ProjItem]()
+    var t1 = List[String]()
+    t1.append("a")
+    t1.append("b")
+    items.append(_ProjItem(1, "alpha", 10.0, t1^, _ProjRating(4.5, 12)))
+
+    var t2 = List[String]()
+    t2.append("c")
+    items.append(_ProjItem(2, "beta", 20.0, t2^, _ProjRating(5.0, 3)))
+
+    var writer = _ProjItemWriter(2.0)
+
+    # Full List via JsonMappedSlice ergonomic List constructor + JsonRef/JsonStr/JsonSlice.
+    var full_env = _MappedEnvelope(JsonMappedSlice(items, writer), len(items))
+    assert_equal(
+        serialize_json(full_env),
+        (
+            '{"items":[{"id":1,"name":"alpha","total":20.0,"tags":["a","b"],'
+            '"rating":{"score":4.5,"votes":12}},{"id":2,"name":"beta","total":40.0,'
+            '"tags":["c"],"rating":{"score":5.0,"votes":3}}],"count":2}'
+        ),
+    )
+
+    # Sub-span (single element) and empty sub-span via Span constructor.
+    var one_span = Span(items)[:1]
+    var one_env = _MappedEnvelope(JsonMappedSlice(one_span, writer), 1)
+    assert_equal(
+        serialize_json(one_env),
+        (
+            '{"items":[{"id":1,"name":"alpha","total":20.0,"tags":["a","b"],'
+            '"rating":{"score":4.5,"votes":12}}],"count":1}'
+        ),
+    )
+
+    var empty_span = Span(items)[:0]
+    var empty_env = _MappedEnvelope(JsonMappedSlice(empty_span, writer), 0)
+    assert_equal(serialize_json(empty_env), '{"items":[],"count":0}')
+
+    # JsonIndexedArray with JsonIndexWriter for non-Span indexed sources.
+    var row_writer = _IndexedRowWriter(Pointer(to=items), 2.0)
+    var idx_full = _IndexedEnvelope(
+        JsonIndexedArray(len(items), row_writer), len(items)
+    )
+    assert_equal(
+        serialize_json(idx_full),
+        (
+            '{"items":[{"id":1,"name":"alpha","total":20.0,"tags":["a","b"],'
+            '"rating":{"score":4.5,"votes":12}},{"id":2,"name":"beta","total":40.0,'
+            '"tags":["c"],"rating":{"score":5.0,"votes":3}}],"count":2}'
+        ),
+    )
+
+    var idx_one = _IndexedEnvelope(JsonIndexedArray(1, row_writer), 1)
+    assert_equal(
+        serialize_json(idx_one),
+        (
+            '{"items":[{"id":1,"name":"alpha","total":20.0,"tags":["a","b"],'
+            '"rating":{"score":4.5,"votes":12}}],"count":1}'
+        ),
+    )
+
+    var idx_empty = _IndexedEnvelope(JsonIndexedArray(0, row_writer), 0)
+    assert_equal(serialize_json(idx_empty), '{"items":[],"count":0}')
+
+    # Verify JsonSlice accepts both List and mutable sub-Span directly.
+    var nums = List[Int]()
+    nums.append(10)
+    nums.append(20)
+    nums.append(30)
+    assert_equal(serialize_json(JsonSlice(nums)), "[10,20,30]")
+    assert_equal(serialize_json(JsonSlice(Span(nums)[:2])), "[10,20]")
+
+    print("  test_projected_reflection_views passed")
+
+
 def main() raises:
     print("Running reflection-based serde tests...")
     print()
@@ -1119,6 +1275,7 @@ def main() raises:
     test_round_trip_list_of_float64()
     test_zero_copy_views_and_writeable()
     test_validated_raw_views()
+    test_projected_reflection_views()
     print()
 
     print("All reflection serde tests passed!")

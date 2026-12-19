@@ -159,6 +159,14 @@ struct JsonStr[o: ImmOrigin](Copyable, JsonWriteable):
         self.bytes = bytes
 
     @always_inline
+    def __init__(out self, ref[Self.o] s: String):
+        var raw = s.as_bytes()
+        self.bytes = Span[UInt8, Self.o](
+            unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[Self.o](),
+            length=len(raw),
+        )
+
+    @always_inline
     def write_json(self, mut w: JsonWriter) raises:
         w.write_string_span(self.bytes)
 
@@ -173,6 +181,25 @@ struct JsonSlice[T: AnyType, o: ImmOrigin](Copyable, JsonWriteable):
         self.data = data
 
     @always_inline
+    def __init__[
+        mut: Bool, span_o: Origin[mut=mut], //
+    ](
+        out self: JsonSlice[Self.T, ImmOrigin(span_o)],
+        data: Span[Self.T, span_o],
+    ):
+        self.data = Span[Self.T, ImmOrigin(span_o)](data)
+
+    @always_inline
+    def __init__[
+        U: Copyable, //
+    ](out self: JsonSlice[U, Self.o], ref[Self.o] items: List[U]):
+        var raw = Span(items)
+        self.data = Span[U, Self.o](
+            unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[Self.o](),
+            length=len(raw),
+        )
+
+    @always_inline
     def write_json(self, mut w: JsonWriter) raises:
         w.write_byte(UInt8(0x5B))
         var n = len(self.data)
@@ -181,6 +208,116 @@ struct JsonSlice[T: AnyType, o: ImmOrigin](Copyable, JsonWriteable):
             if i > 0:
                 w.write_byte(UInt8(0x2C))
             _ser_into(w, ptr.unsafe_offset(i)[])
+        w.write_byte(UInt8(0x5D))
+
+
+struct JsonRef[T: AnyType, o: ImmOrigin](Copyable, JsonWriteable):
+    """Zero-copy borrowed reference view for nested structs or values."""
+
+    var ptr: Pointer[Self.T, Self.o]
+
+    @always_inline
+    def __init__(out self, ref[Self.o] value: Self.T):
+        self.ptr = Pointer(to=value)
+
+    @always_inline
+    def __init__(out self, ptr: Pointer[Self.T, Self.o]):
+        self.ptr = ptr
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        _ser_into(w, self.ptr[])
+
+
+trait JsonItemWriter:
+    """Emits one borrowed element of type `Self.Item` into a `JsonWriter`."""
+
+    comptime Item: AnyType
+
+    def write_item(self, item: Self.Item, mut w: JsonWriter) raises:
+        ...
+
+
+struct JsonMappedSlice[W: JsonItemWriter & Copyable & Deinitable, o: ImmOrigin](
+    Copyable, JsonWriteable
+):
+    """Zero-copy projected sequence view for reflection-based JSON emission.
+
+    Streams `data` directly into `JsonWriter` as a JSON array by calling
+    `writer.write_item(item, w)` on each element without intermediate
+    allocations.
+    """
+
+    var data: Span[Self.W.Item, Self.o]
+    var writer: Self.W
+
+    @always_inline
+    def __init__[
+        U: AnyType, mut: Bool, span_o: Origin[mut=mut], //
+    ](
+        out self: JsonMappedSlice[Self.W, ImmOrigin(span_o)],
+        data: Span[U, span_o],
+        writer: Self.W,
+    ):
+        var imm = Span[U, ImmOrigin(span_o)](data)
+        self.data = rebind[Span[Self.W.Item, ImmOrigin(span_o)]](imm)
+        self.writer = writer.copy()
+
+    @always_inline
+    def __init__[
+        U: Copyable, //
+    ](out self, ref[Self.o] items: List[U], writer: Self.W,):
+        var raw = Span(items)
+        var imm = Span[U, Self.o](
+            unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[Self.o](),
+            length=len(raw),
+        )
+        self.data = rebind[Span[Self.W.Item, Self.o]](imm)
+        self.writer = writer.copy()
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        w.write_byte(UInt8(0x5B))
+        var n = len(self.data)
+        var ptr = self.data.unsafe_ptr()
+        for i in range(n):
+            if i > 0:
+                w.write_byte(UInt8(0x2C))
+            self.writer.write_item(ptr.unsafe_offset(i)[], w)
+        w.write_byte(UInt8(0x5D))
+
+
+trait JsonIndexWriter:
+    """Emits the element at `index` (`0 ..< count`) into a `JsonWriter`."""
+
+    def write_at(self, index: Int, mut w: JsonWriter) raises:
+        ...
+
+
+struct JsonIndexedArray[W: JsonIndexWriter & Copyable & Deinitable](
+    Copyable, JsonWriteable
+):
+    """Zero-copy indexed array view for non-`Span` sources (e.g. DB rows).
+
+    Streams `count` elements directly into `JsonWriter` as a JSON array by
+    calling `writer.write_at(i, w)` for `i in range(count)`.
+    """
+
+    var count: Int
+    var writer: Self.W
+
+    @always_inline
+    def __init__(out self, count: Int, writer: Self.W):
+        self.count = count
+        self.writer = writer.copy()
+
+    @always_inline
+    def write_json(self, mut w: JsonWriter) raises:
+        w.write_byte(UInt8(0x5B))
+        for i in range(self.count):
+            if i > 0:
+                w.write_byte(UInt8(0x2C))
+            self.writer.write_at(i, w)
         w.write_byte(UInt8(0x5D))
 
 
