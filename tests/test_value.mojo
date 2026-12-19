@@ -3,7 +3,7 @@
 from std.collections import Dict, List
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
-from json import Value, Null, loads
+from json import ArrayIndexMap, JsonWriter, Null, Value, loads, write_value
 
 
 def test_null_creation() raises:
@@ -858,6 +858,81 @@ def test_type_name() raises:
     assert_equal(Value("s").type_name(), "string")
     assert_equal(loads("[]").type_name(), "array")
     assert_equal(loads("{}").type_name(), "object")
+
+
+struct _ReverseRotateMap(ArrayIndexMap):
+    var k: Int
+
+    def __init__(out self, k: Int):
+        self.k = k
+
+    @always_inline
+    def map_index(self, out_index: Int, length: Int) -> Int:
+        var rev = length - 1 - out_index
+        var shift = self.k % length
+        return (rev + shift) % length
+
+
+def test_write_value_basic_and_mapped() raises:
+    """`write_value` emits tape views and owned trees, with optional array reordering.
+    """
+    var src = String(
+        '{"k\\"1":[1,2,3,4,5],"nested":{"arr":["clean","a\\nb",true,null,'
+        '18446744073709551615,3.5],"empty":[],"one":[42]}}'
+    )
+    var tape_doc = loads(src)
+
+    # Plain write_value on tape view.
+    var w0 = JsonWriter()
+    write_value(w0, tape_doc)
+    assert_equal(w0^.finish_string(), src)
+
+    # Mapped write_value on tape view (reverse then rotate left by k=2:
+    # [1,2,3,4,5] -> rev [5,4,3,2,1] -> map(i) = (len-1-i + k)%len:
+    # i=0: (4+2)%5=1 (2), i=1: (3+2)%5=0 (1), i=2: (2+2)%5=4 (5),
+    # i=3: (1+2)%5=3 (4), i=4: (0+2)%5=2 (3)).
+    var mapper = _ReverseRotateMap(2)
+    var w1 = JsonWriter()
+    write_value(w1, tape_doc, mapper)
+    var expected = String(
+        '{"k\\"1":[2,1,5,4,3],"nested":{"arr":["a\\nb","clean",3.5,'
+        '18446744073709551615,null,true],"empty":[],"one":[42]}}'
+    )
+    assert_equal(w1^.finish_string(), expected)
+
+    # Mutate a copy so it switches to the OwnedValue representation, then verify
+    # both plain and mapped write_value match identically.
+    var owned_doc = Value.object()
+    var arr1 = Value.array()
+    arr1.append(Value(1))
+    arr1.append(Value(2))
+    arr1.append(Value(3))
+    arr1.append(Value(4))
+    arr1.append(Value(5))
+    owned_doc.set('k"1', arr1^)
+
+    var nested = Value.object()
+    var arr2 = Value.array()
+    arr2.append(Value("clean"))
+    arr2.append(Value("a\nb"))
+    arr2.append(Value(True))
+    arr2.append(Value(None))
+    arr2.append(Value(UInt64(18446744073709551615)))
+    arr2.append(Value(3.5))
+    nested.set("arr", arr2^)
+    nested.set("empty", Value.array())
+    var one = Value.array()
+    one.append(Value(42))
+    nested.set("one", one^)
+    owned_doc.set("nested", nested^)
+
+    var w2 = JsonWriter()
+    write_value(w2, owned_doc)
+    assert_equal(w2^.finish_string(), src)
+
+    var w3 = JsonWriter()
+    write_value(w3, owned_doc, mapper)
+    assert_equal(w3^.finish_string(), expected)
 
 
 def main() raises:

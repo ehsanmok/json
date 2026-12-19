@@ -34,7 +34,7 @@ def _parse_cpu_simdjson(s: String) raises -> Value:
     return make_view_value(arc, root_idx)
 
 
-def _parse_cpu_mojo(var s: String) raises -> Value:
+def _parse_cpu_mojo(var s: String, max_depth: Int = 0) raises -> Value:
     """Parse JSON using the two-pass CPU parser (stage 1 + stage 2)
     into a tape-backed `Document`. The returned `Value` is a view over
     that document.
@@ -43,7 +43,7 @@ def _parse_cpu_mojo(var s: String) raises -> Value:
     walker on the benchmark corpora). Differential testing routes
     through `cpu.parse_cpu_native_tape[force_scalar=True]`.
     """
-    return parse_cpu_native_tape(s^)
+    return parse_cpu_native_tape(s^, max_depth=max_depth)
 
 
 def _parse_cpu[backend: StaticString = "simdjson"](s: String) raises -> Value:
@@ -158,7 +158,9 @@ def loads[target: StaticString = "cpu"](var s: String) raises -> Value:
     return _loads_value[target](s^)
 
 
-def _loads_value[target: StaticString](var s: String) raises -> Value:
+def _loads_value[
+    target: StaticString
+](var s: String, max_depth: Int = 0) raises -> Value:
     """The body of `loads`, callable without overload ambiguity.
 
     `loads` is overloaded on its parameters as well as its arguments,
@@ -166,7 +168,7 @@ def _loads_value[target: StaticString](var s: String) raises -> Value:
     the NDJSON form. Calls that mean "one value" come here instead.
     """
     comptime if target == "cpu":
-        return _parse_cpu_mojo(s^)
+        return _parse_cpu_mojo(s^, max_depth=max_depth)
     elif target == "cpu-simdjson":
         return _parse_cpu["simdjson"](s)
     elif target == "gpu":
@@ -181,7 +183,7 @@ def _loads_value[target: StaticString](var s: String) raises -> Value:
             False
         ), "target='gpu' moved in 0.4.0: install max-core and call json_gpu"
     else:
-        return _parse_cpu_mojo(s^)
+        return _parse_cpu_mojo(s^, max_depth=max_depth)
 
 
 def loads[target: StaticString = "cpu"](bytes: Span[UInt8, _]) raises -> Value:
@@ -220,6 +222,32 @@ def loads[target: StaticString = "cpu"](bytes: Span[UInt8, _]) raises -> Value:
 
 def loads[
     target: StaticString = "cpu"
+](bytes: Span[UInt8, _], config: ParserConfig) raises -> Value:
+    """Deserialize JSON bytes with custom configuration.
+
+    Validates UTF-8 once before constructing the document's owned buffer,
+    then parses according to `config`. On the default `"cpu"` target without
+    comments or trailing commas, `config.max_depth` is enforced directly
+    during stage 2 with no extra copy or preprocessing pass.
+
+    Parameters:
+        target: "cpu" (default), "cpu-simdjson", or "gpu".
+
+    Args:
+        bytes: JSON text to parse.
+        config: Parser configuration (`max_depth`, `allow_comments`,
+            `allow_trailing_comma`, `ijson`).
+
+    Returns:
+        Parsed Value.
+    """
+    if not is_valid_utf8(bytes):
+        raise Error("invalid UTF-8 in input")
+    return loads[target](String(unsafe_from_utf8=bytes), config)
+
+
+def loads[
+    target: StaticString = "cpu"
 ](var s: String, config: ParserConfig) raises -> Value:
     """Deserialize JSON with custom configuration.
 
@@ -243,8 +271,18 @@ def loads[
     # about structure. Both run only when asked for.
     if config.ijson:
         check_no_unpaired_surrogates(s)
-    var preprocessed = preprocess_json(s, config)
-    var value = _loads_value[target](preprocessed^)
+
+    var value: Value
+    comptime if target == "cpu":
+        if not config.allow_comments and not config.allow_trailing_comma:
+            value = _parse_cpu_mojo(s^, max_depth=config.max_depth)
+        else:
+            var preprocessed = preprocess_json(s, config)
+            value = _parse_cpu_mojo(preprocessed^, max_depth=config.max_depth)
+    else:
+        var preprocessed = preprocess_json(s, config)
+        value = _loads_value[target](preprocessed^)
+
     if config.ijson:
         check_unique_member_names(value)
     return value^

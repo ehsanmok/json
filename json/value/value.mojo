@@ -44,9 +44,11 @@ from .node import (
     OWNED_OBJECT,
 )
 from .owned import (
+    ArrayIndexMap,
     _estimate_owned_bytes,
     _owned_to_json,
     _write_owned,
+    _write_owned_mapped,
     _set_at_pointer,
     _value_to_owned,
 )
@@ -1764,6 +1766,78 @@ def write_value(mut w: JsonWriter, v: Value):
         _write_view(w, v._doc.value(), v._tape_idx)
     else:
         _write_owned(w, v._owned)
+
+
+def write_value[M: ArrayIndexMap](mut w: JsonWriter, v: Value, mapper: M):
+    """Emit `v` into `w`, reordering every JSON array through `mapper`.
+
+    Walks either the tape-backed `Document` or the owned `OwnedValue` tree
+    directly by index, without bumping `ArcPointer` refcounts or allocating
+    intermediate `Value` / `String` objects for clean tape strings and keys.
+    """
+    if v._is_view():
+        _write_view_mapped[M](w, v._doc.value()[], v._tape_idx, mapper)
+    else:
+        _write_owned_mapped[M](w, v._owned, mapper)
+
+
+def _write_view_mapped[
+    M: ArrayIndexMap, ascii_only: Bool = False, solidus: Bool = False
+](mut w: JsonWriter, d: Document, tape_idx: Int, mapper: M):
+    """Walk a tape entry into `w`, reordering arrays through `mapper`."""
+    var tag = d.get_tag(tape_idx)
+    if tag == TAPE_TAG_NULL:
+        w.write_null()
+        return
+    if tag == TAPE_TAG_BOOL:
+        w.write_bool(d.get_bool(tape_idx))
+        return
+    if tag == TAPE_TAG_INT or tag == TAPE_TAG_INT_POOL:
+        w.write_int(d.get_int(tape_idx))
+        return
+    if tag == TAPE_TAG_UINT:
+        w.write_uint(d.get_uint(tape_idx))
+        return
+    if tag == TAPE_TAG_FLOAT:
+        w.write_float(d.get_float(tape_idx))
+        return
+    if tag == TAPE_TAG_STRING or tag == TAPE_TAG_STRING_OWNED:
+        if tag == TAPE_TAG_STRING_OWNED:
+            w.write_string[ascii_only, solidus](
+                d.string_pool[Int(d.get_payload(tape_idx))]
+            )
+        else:
+            var off = d.get_string_offset(tape_idx)
+            w.write_string_span[ascii_only, solidus](
+                d.input.as_bytes()[off : off + d.get_string_length(tape_idx)]
+            )
+        return
+    if tag == TAPE_TAG_ARRAY:
+        var count = d.get_count(tape_idx)
+        var child_start = d.get_child_start(tape_idx)
+        w.open_container(UInt8(0x5B))
+        for i in range(count):
+            w.next_child(i == 0)
+            var src = mapper.map_index(i, count)
+            _write_view_mapped[M, ascii_only, solidus](
+                w, d, child_start + src, mapper
+            )
+        w.close_container(UInt8(0x5D), count == 0)
+        return
+    if tag == TAPE_TAG_OBJECT:
+        var pair_count = d.get_count(tape_idx)
+        var child_start = d.get_child_start(tape_idx)
+        w.open_container(UInt8(0x7B))
+        for i in range(pair_count):
+            w.next_child(i == 0)
+            _write_tape_key[ascii_only, solidus](w, d, child_start + 2 * i)
+            w.colon()
+            _write_view_mapped[M, ascii_only, solidus](
+                w, d, child_start + 2 * i + 1, mapper
+            )
+        w.close_container(UInt8(0x7D), pair_count == 0)
+        return
+    w.write_literal("<bad-tape>")
 
 
 def _member_order(d: Document, child_start: Int, pair_count: Int) -> List[Int]:

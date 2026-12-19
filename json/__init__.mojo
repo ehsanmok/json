@@ -87,12 +87,14 @@ from .ijson import (
 
 # Value type.
 from .value import (
+    ArrayIndexMap,
     Null,
     Value,
     ValueArrayIter,
     ValueItemsIter,
     ValueKeysIter,
     ValueValuesIter,
+    write_value,
 )
 
 # Manual ser/de traits.

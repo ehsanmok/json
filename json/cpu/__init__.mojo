@@ -62,7 +62,7 @@ from .stage2 import parse_two_pass_tape
 
 def parse_cpu_native_tape[
     force_scalar: Bool = False
-](var s: String) raises -> Value:
+](var s: String, max_depth: Int = 0) raises -> Value:
     """Two-pass CPU parser that returns a tape-backed `Value` view.
 
     Stage 1 finds structural positions (SIMD by default; scalar with
@@ -78,11 +78,14 @@ def parse_cpu_native_tape[
     Args:
         s: JSON input string. The returned `Value`'s document owns
             this string.
+        max_depth: Maximum container nesting depth. `0` means unlimited.
 
     Returns:
         Tape-backed `Value` view of the document root.
     """
-    var doc = parse_two_pass_tape[force_scalar=force_scalar](s^)
+    var doc = parse_two_pass_tape[force_scalar=force_scalar](
+        s^, max_depth=max_depth
+    )
     var root_idx = doc.root()
     var arc = ArcPointer[Document](doc^)
     return make_view_value(arc, root_idx)

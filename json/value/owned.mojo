@@ -519,6 +519,69 @@ def _write_owned[
     w.write_null()
 
 
+trait ArrayIndexMap:
+    """Maps output positions `0 ..< length` to source element indices when
+    writing arrays via `write_value`.
+
+    Implement this trait to emit a reordered view of every array inside a
+    `Value` directly into a `JsonWriter`, without allocating intermediate
+    `Value` nodes or copying strings.
+    """
+
+    def map_index(self, out_index: Int, length: Int) -> Int:
+        """Return the source index in `0 ..< length` for output slot `out_index`.
+        """
+        ...
+
+
+def _write_owned_mapped[
+    M: ArrayIndexMap, ascii_only: Bool = False, solidus: Bool = False
+](mut w: JsonWriter, o: OwnedValue, mapper: M):
+    """Walk an owned tree into `w`, reordering arrays through `mapper`."""
+    if o.kind == OWNED_NULL:
+        w.write_null()
+        return
+    if o.kind == OWNED_BOOL:
+        w.write_bool(o.bool_val)
+        return
+    if o.kind == OWNED_INT:
+        w.write_int(o.int_val)
+        return
+    if o.kind == OWNED_UINT:
+        w.write_uint(bitcast[DType.uint64](o.int_val))
+        return
+    if o.kind == OWNED_FLOAT:
+        w.write_float(o.float_val)
+        return
+    if o.kind == OWNED_STRING:
+        w.write_string[ascii_only, solidus](o.str_val)
+        return
+    if o.kind == OWNED_ARRAY:
+        var count = len(o.array_val)
+        w.open_container(UInt8(0x5B))
+        for i in range(count):
+            w.next_child(i == 0)
+            var src = mapper.map_index(i, count)
+            _write_owned_mapped[M, ascii_only, solidus](
+                w, o.array_val[src], mapper
+            )
+        w.close_container(UInt8(0x5D), count == 0)
+        return
+    if o.kind == OWNED_OBJECT:
+        var pair_count = len(o.object_keys)
+        w.open_container(UInt8(0x7B))
+        for i in range(pair_count):
+            w.next_child(i == 0)
+            w.write_string[ascii_only, solidus](o.object_keys[i])
+            w.colon()
+            _write_owned_mapped[M, ascii_only, solidus](
+                w, o.object_values[i], mapper
+            )
+        w.close_container(UInt8(0x7D), pair_count == 0)
+        return
+    w.write_null()
+
+
 def _escape_json_string(s: String) -> String:
     """Deprecated shim: use `escape_json_string` from `raw_ops`.
 

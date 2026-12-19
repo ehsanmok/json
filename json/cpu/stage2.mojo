@@ -293,7 +293,7 @@ def _validate_escapes(bytes: Span[UInt8, _], start: Int, end: Int) raises:
 
 def parse_two_pass_tape[
     force_scalar: Bool = False
-](var input: String) raises -> Document:
+](var input: String, max_depth: Int = 0) raises -> Document:
     """End-to-end stage 1 + stage 2 parse that emits a `Document`.
 
     Parameters:
@@ -309,6 +309,7 @@ def parse_two_pass_tape[
     Args:
         input: JSON input. The returned `Document` owns this string,
             so its bytes can back zero-copy string slices on the tape.
+        max_depth: Maximum container nesting depth. `0` means unlimited.
 
     Returns:
         Owned `Document` with the root at `Document.root()`.
@@ -318,10 +319,10 @@ def parse_two_pass_tape[
 
     comptime if force_scalar:
         var index = parse_structural_scalar(input)
-        return parse_into_document(input^, index)
+        return parse_into_document(input^, index, max_depth=max_depth)
     else:
         var index = parse_structural_simd(input)
-        return parse_into_document(input^, index)
+        return parse_into_document(input^, index, max_depth=max_depth)
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +362,7 @@ comptime _FRAME_OBJECT: UInt8 = 1
 
 
 def parse_into_document(
-    var input: String, index: StructuralIndex
+    var input: String, index: StructuralIndex, max_depth: Int = 0
 ) raises -> Document:
     """Build a `Document` (tape + side pools) by walking the structural
     index over `input`. The returned document owns `input`.
@@ -370,6 +371,7 @@ def parse_into_document(
         input: Original JSON bytes.
         index: Output of stage 1. Borrowed immutably -- `positions` is
             read in place, no copy on entry.
+        max_depth: Maximum container nesting depth. `0` means unlimited.
 
     Returns:
         Owned `Document` whose root entry is the last tape slot.
@@ -442,6 +444,13 @@ def parse_into_document(
                 )
             pos_idx += 1
 
+            if max_depth > 0 and len(stack) + 1 > max_depth:
+                raise parse_error(
+                    "JSON exceeds maximum depth of " + String(max_depth),
+                    doc.input.as_bytes(),
+                    i,
+                )
+
             var headers_lo = len(headers_scratch)
             var after_open = _skip_ws(bytes, i + 1, n)
             var bytes_ref = doc.input.as_bytes()
@@ -487,6 +496,13 @@ def parse_into_document(
                     i,
                 )
             pos_idx += 1
+
+            if max_depth > 0 and len(stack) + 1 > max_depth:
+                raise parse_error(
+                    "JSON exceeds maximum depth of " + String(max_depth),
+                    doc.input.as_bytes(),
+                    i,
+                )
 
             var headers_lo = len(headers_scratch)
             var after_open = _skip_ws(bytes, i + 1, n)

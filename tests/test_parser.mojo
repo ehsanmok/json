@@ -2,7 +2,7 @@
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
-from json import dumps, loads
+from json import ParserConfig, dumps, loads
 
 
 # =============================================================================
@@ -385,6 +385,68 @@ def test_loads_from_bytes_rejects_invalid_utf8() raises:
     except:
         raised = True
     assert_true(raised)
+
+
+def test_loads_bytes_with_config_max_depth() raises:
+    """Stage-2 max_depth enforces depth on bytes and catches empty containers.
+    """
+    var d1 = ParserConfig(max_depth=1)
+    assert_equal(dumps(loads(String("[]").as_bytes(), d1)), "[]")
+    assert_equal(dumps(loads(String("{}").as_bytes(), d1)), "{}")
+    assert_equal(dumps(loads(String("[1,2,3]").as_bytes(), d1)), "[1,2,3]")
+
+    # Empty nested containers must still trip max_depth=1 before fast paths.
+    var raised = False
+    try:
+        _ = loads(String("[[]]").as_bytes(), d1)
+    except e:
+        raised = True
+        assert_true("maximum depth" in String(e), String(e))
+    assert_true(raised, "[[]] must exceed max_depth=1")
+
+    raised = False
+    try:
+        _ = loads(String('{"a":{}}').as_bytes(), d1)
+    except e:
+        raised = True
+        assert_true("maximum depth" in String(e), String(e))
+    assert_true(raised, '{"a":{}} must exceed max_depth=1')
+
+    # Sibling containers at depth 2 fit within max_depth=2.
+    var d2 = ParserConfig(max_depth=2)
+    assert_equal(dumps(loads(String("[[],[]]").as_bytes(), d2)), "[[],[]]")
+    assert_equal(
+        dumps(loads(String('{"a":{},"b":[]}').as_bytes(), d2)),
+        '{"a":{},"b":[]}',
+    )
+
+    # Invalid UTF-8 bytes are still rejected when config is passed.
+    var bad = List[UInt8](capacity=4)
+    bad.append(0x5B)
+    bad.append(0xFF)
+    bad.append(0x5D)
+    raised = False
+    try:
+        _ = loads(Span(bad), ParserConfig(max_depth=8))
+    except:
+        raised = True
+    assert_true(raised, "invalid UTF-8 bytes must raise with ParserConfig")
+
+    # Lenient extensions and I-JSON also work through the byte overload.
+    var lenient = ParserConfig(
+        max_depth=3, allow_comments=True, allow_trailing_comma=True
+    )
+    var parsed = loads(String("[1, /* c */ 2,]").as_bytes(), lenient)
+    assert_equal(dumps(parsed), "[1,2]")
+
+    raised = False
+    try:
+        _ = loads(
+            String('{"a":1,"a":2}').as_bytes(), ParserConfig.interoperable()
+        )
+    except:
+        raised = True
+    assert_true(raised, "ijson duplicate key must raise via bytes overload")
 
 
 def main() raises:

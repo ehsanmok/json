@@ -22,6 +22,7 @@ from .value import (
     ValueKeysIter,
     ValueValuesIter,
     make_view_value,
+    write_value,
     _value_to_json,
 )
 from .raw_ops import (
@@ -44,6 +45,7 @@ from .node import (
     OWNED_OBJECT,
 )
 from .owned import (
+    ArrayIndexMap,
     _value_to_owned,
     _parse_owned_value,
     _owned_to_json,
