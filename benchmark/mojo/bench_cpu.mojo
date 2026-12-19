@@ -106,6 +106,36 @@ def _walk(v: Value) -> Int:
     return 0
 
 
+def _walk_lazy(v: Value) -> Int:
+    """Visit every node via lazy iterators (`items()` / `__iter__()`)."""
+    if v.is_object():
+        var sum = 0
+        try:
+            for pair in v.items():
+                sum += pair[0].byte_length()
+                sum += _walk_lazy(pair[1])
+        except:
+            pass
+        return sum
+    if v.is_array():
+        var sum = 0
+        try:
+            for child in v:
+                sum += _walk_lazy(child)
+        except:
+            pass
+        return sum
+    if v.is_string():
+        return v.string_value().byte_length()
+    if v.is_int():
+        return Int(v.int_value())
+    if v.is_float():
+        return Int(v.float_value())
+    if v.is_bool():
+        return 1 if v.bool_value() else 0
+    return 0
+
+
 def _make_pool(json_str: String, n: Int) raises -> List[String]:
     """Pre-build `n` independent copies of `json_str` for the bench loop.
 
@@ -177,17 +207,18 @@ def _bench_parse_only[
     """Time `parse_cpu_native_tape` + root-tag peek for `num_iters`
     iterations after `num_warmup` warmup runs."""
     var warm_pool = _make_pool(json_str, num_warmup)
-    for i in range(num_warmup):
+    for _ in range(num_warmup):
         var v = parse_cpu_native_tape[force_scalar=force_scalar](
-            warm_pool[i].copy()
+            warm_pool.pop()
         )
         _ = v.is_object()
 
     var pool = _make_pool(json_str, num_iters)
     var times = List[Int](capacity=num_iters)
-    for i in range(num_iters):
+    for _ in range(num_iters):
+        var s = pool.pop()
         var t0 = perf_counter_ns()
-        var v = parse_cpu_native_tape[force_scalar=force_scalar](pool[i].copy())
+        var v = parse_cpu_native_tape[force_scalar=force_scalar](s^)
         _ = v.is_object()
         var t1 = perf_counter_ns()
         times.append(t1 - t0)
@@ -208,18 +239,50 @@ def _bench_parse_traverse[
     """Time `parse_cpu_native_tape` + full DOM walk for `num_iters`
     iterations after `num_warmup` warmup runs."""
     var warm_pool = _make_pool(json_str, num_warmup)
-    for i in range(num_warmup):
+    for _ in range(num_warmup):
         var v = parse_cpu_native_tape[force_scalar=force_scalar](
-            warm_pool[i].copy()
+            warm_pool.pop()
         )
         _ = _walk(v)
 
     var pool = _make_pool(json_str, num_iters)
     var times = List[Int](capacity=num_iters)
-    for i in range(num_iters):
+    for _ in range(num_iters):
+        var s = pool.pop()
         var t0 = perf_counter_ns()
-        var v = parse_cpu_native_tape[force_scalar=force_scalar](pool[i].copy())
+        var v = parse_cpu_native_tape[force_scalar=force_scalar](s^)
         _ = _walk(v)
+        var t1 = perf_counter_ns()
+        times.append(t1 - t0)
+
+    var stats = _percentiles(times)
+    _print_row(label, stats[0], stats[1], stats[2], file_size)
+
+
+def _bench_parse_traverse_lazy[
+    force_scalar: Bool
+](
+    json_str: String,
+    file_size: Int,
+    label: String,
+    num_warmup: Int,
+    num_iters: Int,
+) raises:
+    """Time `parse_cpu_native_tape` + lazy DOM walk."""
+    var warm_pool = _make_pool(json_str, num_warmup)
+    for _ in range(num_warmup):
+        var v = parse_cpu_native_tape[force_scalar=force_scalar](
+            warm_pool.pop()
+        )
+        _ = _walk_lazy(v)
+
+    var pool = _make_pool(json_str, num_iters)
+    var times = List[Int](capacity=num_iters)
+    for _ in range(num_iters):
+        var s = pool.pop()
+        var t0 = perf_counter_ns()
+        var v = parse_cpu_native_tape[force_scalar=force_scalar](s^)
+        _ = _walk_lazy(v)
         var t1 = perf_counter_ns()
         times.append(t1 - t0)
 
@@ -268,6 +331,9 @@ def main() raises:
     )
     _bench_parse_traverse[False](
         json_str, file_size, "parse_traverse(simd  )", num_warmup, num_iters
+    )
+    _bench_parse_traverse_lazy[False](
+        json_str, file_size, "parse_trav_lzy(simd  )", num_warmup, num_iters
     )
     _bench_parse_traverse[True](
         json_str, file_size, "parse_traverse(scalar)", num_warmup, num_iters
