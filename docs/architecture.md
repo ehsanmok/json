@@ -12,7 +12,7 @@ reflection serde) operates on one model.
 |---|---|---|
 | RFC 8259 (JSON) | `cpu/stage1.mojo`, `cpu/stage2.mojo`, `cpu/number_parse.mojo`, `cpu/validate.mojo` | `tests/conformance/rfc8259.json` |
 | RFC 7493 (I-JSON) | `ijson.mojo`, opt in with `ParserConfig.interoperable()` | `tests/conformance/rfc7493-ijson.json` |
-| RFC 6901 (JSON Pointer) | `pointer.mojo`, used by `Value.at`, `patch.mojo` and `lazy.mojo` | `tests/conformance/rfc6901-pointer.json` |
+| RFC 6901 (JSON Pointer) | `pointer.mojo`, used by `Value.at`, `ondemand.mojo`, `patch.mojo` and `lazy.mojo` | `tests/conformance/rfc6901-pointer.json` |
 | RFC 6902 (JSON Patch) | `patch.mojo` | `tests/conformance/rfc6902-patch.json` |
 | RFC 7396 (JSON Merge Patch) | `patch.mojo` | `tests/conformance/rfc7396-merge-patch.json` |
 | RFC 9535 (JSONPath) | `jsonpath.mojo` | the specification's own worked examples, in `tests/test_jsonpath.mojo` |
@@ -107,17 +107,24 @@ bytes for structure.
 **Location:**
 - `json/cpu/stage1_scalar.mojo` -- byte-by-byte oracle (canonical;
   used for correctness validation of the SIMD path).
-- `json/cpu/stage1.mojo` -- 32-byte SIMD scan via
-  `memory.unsafe.pack_bits`.
-- `json/cpu/stage2.mojo` -- index walker; emits `Value`. Strict
-  validation for trailing commas, double commas, leading zeros,
-  missing colons, missing values, unquoted keys, invalid escapes,
-  and trailing top-level content.
+- `json/cpu/stage1.mojo` -- 64-byte SIMD structural index with
+  PSHUFB-style nibble classification, hardware CLMUL prefix-XOR
+  (`json/cpu/simd_clmul.mojo`), and fused UTF-8 validation
+  (`json/cpu/validate.mojo`).
+- `json/cpu/stage2.mojo` -- zero-rescan index walker; emits a
+  `Document` tape using the exact 0-ULP Eisel-Lemire float parser
+  (`json/cpu/number_parse.mojo`, `json/cpu/pow5_table.mojo`) and SWAR
+  integer parsing. Strict validation for trailing commas, double
+  commas, leading zeros, missing colons, missing values, unquoted
+  keys, invalid escapes, and trailing top-level content.
 - `json/cpu/__init__.parse_cpu_native_tape[force_scalar=False|True]`
-  -- the public CPU entry point; emits a tape-backed `Value` view.
-  Default is SIMD (~1.2x faster than the scalar walker on the
-  benchmark corpora); pass `force_scalar=True` for differential
-  testing against the scalar oracle.
+  -- the public CPU entry point; emits a tape-backed `Value` view (or
+  a raw `Document` via `parse_document`). Default is SIMD; pass
+  `force_scalar=True` for differential testing against the scalar
+  oracle.
+- `json/ondemand.mojo` -- zero-tape forward cursor (`on_demand` /
+  `on_demand_ndjson`) with chained indexing, RFC 6901 JSON Pointer
+  (`at` / `try_at`), and `.decode[T]()`.
 - `tests/test_stage1_equivalence.mojo` -- asserts stage 1 SIMD and
   scalar produce byte-identical position lists, including a
   full-document run against the benchmark corpora.
@@ -125,18 +132,20 @@ bytes for structure.
 **Performance (`pixi run -e dev bench-cpu`):**
 
 Both benches use the same protocol: 3 warmup + 100 measured
-iterations, min-time-derived throughput. The bench reports two
-workloads per parser:
+iterations, min-time-derived throughput (`-D ASSERT=none`). The bench
+reports four Mojo workloads alongside native `simdjson` C++:
 
 * `parse_only`: `loads(...)` + peek the root tag.
-* `parse_traverse`: parse + recursively visit every leaf via
-  the public `Value` API.
+* `parse_trav_ref`: `parse_document(...)` + full traversal via
+  borrowed `ValueRef` (zero refcount traffic, `string_span()`).
+* `ondemand_find`: `on_demand(...)` zero-tape cursor scan.
+* `parse_traverse`: `loads(...)` + recursively visit every leaf via
+  the `ArcPointer`-backed `Value` API.
 
-`parse_traverse` only adds a small constant on top of `parse_only`
-on the Mojo side because every `Value` is a stable tape index, so
-iteration is a tape walk and not a re-parse. The remaining gap to
-native simdjson on `parse_only` is algorithmic (no Eisel-Lemire
-float fast path, no AVX-512 64-byte chunks). Full breakdown in
+`parse_trav_ref` adds only ~10-16% on top of `parse_only` because
+`ValueRef` walks `Document.tape` directly without touching atomic
+refcounts, and `ondemand_find` matches or exceeds `parse_only` by
+skipping tape construction altogether. Full breakdown in
 [performance.md](./performance.md).
 
 **Usage:**
@@ -293,16 +302,20 @@ See [API Reference](https://ehsanmok.github.io/json/) for complete `Value` metho
 json/
 ├── __init__.mojo              # Public API exports
 ├── prelude.mojo               # `from json.prelude import *` shortcut
-├── parser.mojo                # Unified CPU/GPU dispatch, loads / load
+├── parser.mojo                # Unified CPU dispatch: loads / load / parse_document
 ├── serialize.mojo             # dumps / dump
-├── document.mojo              # Tape-backed Document (single source of truth)
+├── dtoa.mojo                  # Schubfach shortest round-trip Float64 formatter
+├── reader.mojo                # Forward byte cursor (JsonReader) for direct serde & On-Demand
+├── writer.mojo                # Buffered byte sink (JsonWriter) with SIMD escape scan
+├── document.mojo              # Tape-backed Document + borrowed ValueRef
+├── ondemand.mojo              # Zero-tape On-Demand cursor & on_demand_ndjson
 ├── value/
 │   ├── __init__.mojo         # Re-exports
-│   ├── value.mojo            # Tape-backed Value view
+│   ├── value.mojo            # Tape-backed Value view (incl. string_span())
+│   ├── node.mojo             # Owned node payload types
 │   ├── owned.mojo            # OwnedValue + _value_to_owned bridge
 │   └── raw_ops.mojo          # String ops shared with LazyValue
 ├── types.mojo                 # JSONInput, JSONResult
-├── iterator.mojo              # JSONIterator
 ├── ndjson.mojo                # NDJSON parsing / serialization
 ├── lazy.mojo                  # LazyValue (on-demand parsing of substrings)
 ├── streaming.mojo             # Streaming parser for huge files
@@ -312,21 +325,26 @@ json/
 ├── pointer.mojo               # JSON Pointer (RFC 6901), shared by every layer
 ├── patch.mojo                 # JSON Patch & Merge Patch (RFC 6902 / 7396)
 ├── jsonpath.mojo              # JSONPath (RFC 9535)
-├── gpu/                       # opt-in; needs max-core (see LICENSE-GPU.md)
 ├── regex.mojo                 # I-Regexp (RFC 9485), for schema and JSONPath
 ├── schema.mojo                # JSON Schema draft 2020-12
 ├── ijson.mojo                 # I-JSON (RFC 7493) checks
-├── reflection.mojo            # Compile-time reflection serde
-├── deserialize.mojo           # serialize_json / deserialize_json
+├── reflection.mojo            # Compile-time reflection serde + zero-copy views
+├── deserialize.mojo           # Manual Deserializable trait & getters
 ├── cpu/
 │   ├── __init__.mojo         # CPU dispatch entry points
 │   ├── types.mojo            # Common JSON type constants
+│   ├── simd_clmul.mojo       # Hardware CLMUL (pclmulqdq / pmull) prefix-XOR
+│   ├── validate.mojo         # SIMD UTF-8 validation & escape classification
+│   ├── pow5_table.mojo       # 128-bit power-of-5 table for Eisel-Lemire
+│   ├── number_parse.mojo     # Exact 0-ULP Eisel-Lemire Float64 & SWAR Int parser
 │   ├── stage1_scalar.mojo    # Byte-by-byte structural index oracle
-│   ├── stage1.mojo           # SIMD structural index (pack_bits)
-│   ├── stage2.mojo           # Index walker -> Document tape
+│   ├── stage1.mojo           # 64-byte SIMD structural index
+│   ├── stage2.mojo           # Zero-rescan index walker -> Document tape
 │   ├── simdjson_ffi.mojo     # simdjson FFI bindings (target='cpu-simdjson')
 │   └── simdjson_ffi/         # C++ simdjson wrapper (libsimdjson via conda)
-└── gpu/
+└── gpu/                       # Opt-in; needs max-core (see LICENSE-GPU.md)
+    ├── __init__.mojo          # Public json.gpu exports
+    ├── backend.mojo           # loads / load with GPU dispatch
     ├── parser.mojo            # GPU parser entry points
     ├── kernels.mojo           # Fused structural-scan kernels
     ├── stream_compact.mojo    # GPU stream compaction
@@ -336,15 +354,23 @@ json/
 tests/
 ├── test_api.mojo                   # Unified API (loads / dumps / load / dump)
 ├── test_value.mojo                 # Tape-backed Value semantics
+├── test_valueref.mojo              # Borrowed ValueRef + parse_document
 ├── test_value_mutation.mojo        # COW mutation propagation
+├── test_value_build_scaling.mojo   # Value tree construction scaling
+├── test_ondemand.mojo              # On-Demand cursor, JSON Pointer, NDJSON
 ├── test_document.mojo              # Document / tape construction
 ├── test_parser.mojo                # CPU parser (loads dispatch)
+├── test_reader.mojo                # JsonReader cursor tests
+├── test_writer.mojo                # JsonWriter direct sink tests
+├── test_validate.mojo              # SIMD UTF-8 & escape validation tests
+├── test_number_parse.mojo          # Eisel-Lemire float & integer parser tests
+├── test_float_format.mojo          # Schubfach dtoa round-trip formatting tests
 ├── test_stage1_equivalence.mojo    # Stage 1 SIMD == scalar oracle
 ├── test_stage2_tape.mojo           # Stage 2 tape-emission unit tests
 ├── test_backend_equivalence.mojo   # CPU native parser == simdjson FFI
 ├── test_serialize.mojo             # Serialization
 ├── test_serde.mojo                 # Manual Serializable / Deserializable traits
-├── test_reflection.mojo            # Compile-time reflection serde
+├── test_reflection.mojo            # Compile-time reflection serde & borrowed views
 ├── test_patch.mojo                 # JSON Patch / Merge Patch
 ├── test_jsonpath.mojo              # JSONPath (RFC 9535)
 ├── test_regex.mojo                 # I-Regexp (RFC 9485)
@@ -361,9 +387,12 @@ tests/
 benchmark/
 ├── datasets/                       # Benchmark files
 ├── mojo/
-│   ├── bench_cpu.mojo             # CPU bench: parse_only + parse_traverse
+│   ├── bench_cpu.mojo             # CPU bench: parse_only, parse_trav_ref, ondemand_find, parse_traverse
+│   ├── bench_serde.mojo           # Typed serde bench: serialize_json / deserialize_json vs Value
+│   ├── bench_build.mojo           # Value tree construction + dumps bench
 │   ├── bench_backend.mojo         # Cross-backend comparison harness
-│   └── bench_gpu.mojo             # GPU bench
+│   ├── bench_gpu.mojo             # GPU bench
+│   └── bench_gpu_apple.mojo       # Apple Metal GPU sweep
 ├── cpp/
 │   └── bench_simdjson.cpp         # Native simdjson C++ reference bench
 └── cuJSON/                         # Optional cuJSON checkout (cloned manually;

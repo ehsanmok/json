@@ -165,16 +165,16 @@ types are different jobs.
 ### Numbers
 
 Five record shapes, 100 records each, median of seven calibrated
-batches, Apple M3 Pro, `-D ASSERT=none`. Reproduce with
+batches, x86 host, `-D ASSERT=none`. Reproduce with
 `pixi run -e dev bench-serde`.
 
-| Shape | Bytes | `deserialize_json` | `loads` + `Value` walk | `serialize_json` |
-|---|---:|---:|---:|---:|
-| message | 16 KB | 15.6 us | 53.2 us | 12.4 us |
-| document | 47 KB | 60.8 us | 186.0 us | 31.5 us |
-| telemetry | 43 KB | 82.0 us | 141.6 us | 117.4 us |
-| strings | 43 KB | 61.2 us | 109.6 us | 33.7 us |
-| event | 27 KB | 38.8 us | 93.5 us | 14.7 us |
+| Shape | Bytes | `deserialize_json` | `loads` + `Value` walk | `serialize_json` | `dumps` |
+|---|---:|---:|---:|---:|---:|
+| message | 16 KB | 15.1 us | 45.2 us | 5.4 us | 14.2 us |
+| document | 47 KB | 65.7 us | 178.4 us | 11.2 us | 53.9 us |
+| telemetry | 43 KB | 99.6 us | 222.6 us | 104.2 us | 131.3 us |
+| strings | 43 KB | 95.7 us | 144.7 us | 12.3 us | 36.1 us |
+| event | 27 KB | 41.0 us | 82.3 us | 5.7 us | 25.5 us |
 
 ### What the read path costs, and what it stopped costing
 
@@ -212,54 +212,59 @@ about 15 ns per token on the document shape. In order of effect:
    immutably so the unrolled match loop does not reload its state after
    every candidate.
 
-### What the float writer cost, and what it costs now
+### Shortest round-trip float formatting (Schubfach `dtoa`)
 
-Writing floats is still the slowest thing this library does, but by a
-smaller margin than it was. The telemetry shape, 32 floats per record,
-serialized in 166 us where the strings shape of the same size in bytes
-took 34. It now takes 117.
+Writing floats is still the heaviest scalar operation on telemetry-like
+workloads (32 floats per record), but `v0.5.0` replaced the older
+Grisu2 implementation with **Schubfach** (`json/dtoa.mojo`):
 
-Two things were wrong, and the obvious one was not the cost.
+1. **Exact shortest round-trip with zero fallback.** Schubfach scales
+   the IEEE-754 mantissa by a single 128-bit cached power of 10
+   (`pow10` table), tests at most two candidate intervals, and always
+   produces the shortest decimal representation that rounds back to
+   the exact `Float64` bit pattern -- no multi-precision Dragonbox/bignum
+   fallback path is needed.
+2. **2-digit table emission.** Both `dtoa.mojo` and `JsonWriter`'s
+   integer formatter emit digits two at a time from a 200-byte lookup
+   table, halving division/modulo work on every number.
+3. **SIMD string-escape scanning in `JsonWriter`.** `write_string`
+   scans 16/32 bytes at a time for quotes, backslashes, and control
+   characters (`< 0x20`), copying clean chunks directly into the
+   writer's byte buffer with a single `memcpy`.
 
-Indexing a `comptime` array copies the whole array into the caller's
-frame before the first read, which for the Grisu2 cached powers is
-about a kilobyte per float. Moving both tables into constant data made
-digit generation *slower*, not faster, and was reverted. The integer
-writer did gain from the same change, which is what took the document
-shape from 37 us to 31 us.
+### Zero-copy reflection read/write views
 
-The real cost was dividing by a value the compiler could not see.
-Grisu2's integral loop divided by `pow10[kappa - 1]`, so every digit
-was a real 32-bit division. Unrolling the loop over the ten possible
-digit counts makes each divisor a literal and each division the
-multiply-and-shift a compiler emits for one. With a cheaper digit
-count and one fewer table, `shortest_digits` went from 51.2 to 42.1 ns
-per float on random mantissas, and rather more than that on the short
-decimals real payloads are made of.
+For workloads that want to avoid per-string heap allocations even on
+typed structs:
+
+- **Read side:** `BorrowedStr[origin]` + `deserialize_json_borrowed`
+  borrows unescaped JSON string fields directly as slices into the
+  input `Span[UInt8, origin]`, allocating an owned `String` only when
+  a field actually contains backslash escapes.
+- **Write side:** `JsonStr`, `JsonSlice`, `JsonRef`, `JsonMappedSlice`,
+  `JsonIndexedArray`, and `ValidatedRawJson` let callers serialize
+  existing buffers directly through `JsonWriter` without copying into
+  intermediate owned structs or `List[String]`s.
 
 ## CPU Performance
 
-json has one CPU code path served by `loads(target='cpu')`: a pure
-Mojo two-pass parser that emits a packed `Document` tape. Stage 1
-finds structural positions; stage 2 walks them and writes typed
-tape entries. SIMD stage 1 is the default; opt into the scalar
-oracle with `parse_cpu_native_tape[force_scalar=True]` (it exists
-mainly to validate the SIMD path under fuzzing).
+json exposes three CPU read paths backed by the same SIMD primitives:
 
-`Value` is a tape-backed view over the resulting `Document`,
-sharing it via `ArcPointer`. Children are computed by walking
-`Document.tape` -- there is no on-access re-parse, no raw
-substring rescan, and no duplicate-key collapse. Strings are stored
-as `(offset, length)` slices into the original input and only
-materialise an owned `String` when the bytes need unescaping or the
-caller asks for one.
+1. **`loads(target='cpu')` + `Value`** -- pure-Mojo two-pass parser
+   emitting a packed `Document` tape wrapped in an `ArcPointer`-shared
+   `Value` view. Best for general DOM navigation, JSONPath/Patch/Schema,
+   and copy-on-write mutation (`doc.set_at("/a/b", v)`).
+2. **`parse_document` + `ValueRef`** -- parses into the same `Document`
+   tape and traverses via borrowed `ValueRef[origin]` handles with zero
+   `ArcPointer` refcount traffic and zero-copy `string_span()` reads.
+3. **`on_demand` / `on_demand_ndjson`** -- zero-tape forward cursor
+   over raw UTF-8 bytes with chained indexing, RFC 6901 JSON Pointer
+   (`at` / `try_at`), and `.decode[T]()` into reflection structs.
 
-The GPU pipeline emits the same `Document` shape, so CPU and GPU
-agree on one DOM representation, and a `Value` from either backend is
-just a stable index into the same tape. Mutating one converts it to
-the owned tree once, not once per write. A nested write is addressed
-by pointer -- `doc.set_at("/a/b", v)` -- because a subscript hands
-back an independent value rather than a handle into its parent.
+SIMD stage 1 is the default; opt into the scalar oracle with
+`parse_cpu_native_tape[force_scalar=True]` (used for differential
+fuzzing and stage-1 equivalence tests). The GPU pipeline emits the
+same `Document` shape, so CPU and GPU share one DOM representation.
 
 ### Benchmark methodology
 
@@ -282,28 +287,33 @@ protocol:
   and is not an apples-to-apples comparison. `pixi run -e dev
   bench-cpu` already wires the flag in.
 
-Two workloads:
+Four workloads:
 
 * **`parse_only`** -- `loads(...)` and peek the root tag. Measures
-  parse cost in isolation. The compiler can't elide the parse
-  because the root tag is touched.
-* **`parse_traverse`** -- parse and recursively visit every leaf
-  via the public API (`array_items` / `object_items` / `*_value`).
-  This is what real consumers do, and on the tape representation
-  it adds only a small constant on top of `parse_only`.
+  full two-pass DOM parse cost in isolation.
+* **`parse_trav_ref`** -- `parse_document(...)` + recursively visit
+  every leaf via `ValueRef` (`string_span()` / scalar getters). Measures
+  full DOM parse + traversal with zero refcount overhead.
+* **`ondemand_find`** -- `on_demand(...)` zero-tape cursor scan over
+  the document.
+* **`parse_traverse`** -- `loads(...)` + recursively visit every leaf
+  via the `ArcPointer`-backed `Value` API (`array_items` /
+  `object_items` / `*_value`).
 
-### Numbers (x86 host, Mojo native two-pass)
+### Numbers (x86 host, Mojo native v0.5.0)
 
-| Corpus | Size | `parse_only` (simd) | `parse_traverse` (simd) |
-|---|---|---|---|
-| `twitter.json` | 616 KB | 0.598 ms / 1.06 GB/s | 0.985 ms / 0.64 GB/s |
-| `citm_catalog.json` | 1.7 MB | 1.109 ms / 1.56 GB/s | 1.980 ms / 0.87 GB/s |
+| Corpus | Size | `parse_only` (simd) | `parse_trav_ref` (`ValueRef`) | `ondemand_find` (`on_demand`) | `parse_traverse` (`Value`) |
+|---|---:|---:|---:|---:|---:|
+| `twitter.json` | 616 KB | 0.396 ms / 1.60 GB/s | 0.435 ms / 1.45 GB/s | 0.372 ms / 1.70 GB/s | 1.13 ms / 0.56 GB/s |
+| `citm_catalog.json` | 1.7 MB | 0.760 ms / 2.27 GB/s | 0.884 ms / 1.95 GB/s | 0.753 ms / 2.29 GB/s | 2.41 ms / 0.72 GB/s |
 
-* The Mojo `parse_traverse` cost is ~2x the `parse_only` cost --
-  traversal walks every tape slot and materializes zero-copy keys
-  / strings on demand. There is no on-access re-parse, no raw
-  substring rescan, and no per-iteration allocation other than the
-  document itself.
+* `parse_trav_ref` adds only ~10-16% on top of `parse_only` because
+  `ValueRef` walks `Document.tape` with a raw borrowed pointer and
+  `string_span()` returns zero-copy slices directly into `Document.input`.
+* `parse_traverse` pays per-node `ArcPointer` refcount and `String`
+  materialization when walking through owned `Value` handles; switching
+  hot read loops to `parse_document` + `ValueRef` (or `Value.string_span()`)
+  recovers ~2.6-2.7x end-to-end throughput.
 * simdjson's `target='cpu-simdjson'` FFI shim is intentionally not
   in this table; the FFI marshalling cost dominates and it has not
   been competitive with the native Mojo path for several releases.
@@ -313,58 +323,60 @@ Two workloads:
 
 ### Key CPU optimizations
 
-Stage 1 (structural indexing) -- now ~5+ GB/s in isolation:
+Stage 1 (structural indexing, UTF-8 validation, escape tracking):
 
 1. **PSHUFB-style nibble classifier** -- a single
    `SIMD._dynamic_shuffle` pair plus an OR replaces the per-byte
    `eq` chain that classified `{ } [ ] : , " \\` and whitespace.
-2. **Branchless 64-byte chunks** -- with `prefix_xor64` and
-   `find_escape_mask64` (the simdjson-style escape / in-string
-   branchless propagation), we process 64 bytes per iteration with
-   no per-marker scalar dispatch in the common case.
-3. **Two fast paths** -- chunks with no markers and no active
+2. **Hardware CLMUL prefix-XOR (`json/cpu/simd_clmul.mojo`)** --
+   uses x86 `pclmulqdq` (`llvm.x86.pclmulqdq`) and ARM64 `pmull`
+   (`llvm.aarch64.neon.pmull64`) to compute the 64-bit in-string mask
+   in a single instruction, with a portable 6-shift fallback on other
+   targets.
+3. **Fused SIMD UTF-8 validation & escape classification
+   (`json/cpu/validate.mojo`)** -- validates UTF-8 over the same
+   64-byte chunks during Stage 1 with an ASCII fast path (`high_bit == 0`),
+   eliminating a separate validation pass over the input.
+4. **Two fast paths** -- chunks with no markers and no active
    string state skip all bit-twiddling; chunks with no quotes /
    backslashes and no active string emit structurals directly
    without escape computation.
 
-Stage 2 (tape emission):
+Stage 2 (zero-rescan tape emission & number parsing):
 
-4. **Zero-copy clean strings and keys** -- `TAPE_TAG_STRING` and
+5. **Zero-rescan Stage 2** -- Stage 1 records the complete structural
+   and pseudo-structural index, so Stage 2 walks tokens directly
+   without redundant byte-level re-scanning between values.
+6. **Zero-copy clean strings and keys** -- `TAPE_TAG_STRING` and
    `TAPE_TAG_KEY_INLINE` store `(offset, length)` slices into
    `Document.input`. No allocation, no `memcpy`, no
    `string_pool` / `key_pool` append on the hot path. Only
    strings / keys that actually contain escapes spill to the
    side pools.
-5. **SWAR 8-digit integer parser** -- 8 ASCII digit bytes loaded
+7. **Exact 0-ULP Eisel-Lemire float parser (`json/cpu/number_parse.mojo`,
+   `json/cpu/pow5_table.mojo`)** -- parses IEEE-754 `Float64` values in
+   pure Mojo using a 128-bit `pow5` lookup table with an exact
+   big-integer fallback for the rare halfway boundary cases, avoiding
+   `atof` and temporary string allocations on the hot path.
+8. **SWAR 8-digit integer parser** -- 8 ASCII digit bytes loaded
    as a `SIMD[UInt8, 8]`, multiplied by a power-of-10 vector,
    reduced with a single `reduce_add`. Compiles to a tight NEON
    `umlal+addv` sequence; AVX2 gets `vpmulld+horizontal sum`.
-6. **SIMD backslash scan** -- the scalar "does this string contain
-   `\\`?" loop is replaced with a 32-byte `eq+reduce_or` scan,
-   exiting on the first chunk in the no-escape case.
-7. **SIMD whitespace skip with scalar prelude** -- 4-byte scalar
-   prelude for the dense-JSON case (0-3 ws bytes), then a 32-byte
-   SIMD body using `pack_bits` + `count_trailing_zeros` for
-   pretty-printed whitespace runs.
-8. **Bulk `memcpy` flush** -- when a container closes, its
+9. **Bulk `memcpy` flush** -- when a container closes, its
    children's headers are copied from `headers_scratch` into
    `doc.tape` in one `memcpy` instead of one append per header.
 
-### What's left to close the gap
+### What's left to close the remaining gap to C++ simdjson
 
-The remaining gap on `parse_only` is algorithmic:
-
-1. **No Eisel-Lemire float fast path.** `_emit_number` still spills
-   to `atof` for floats. Eisel-Lemire would parse most floats
-   without allocation; integer parsing already uses SWAR.
-2. **Stage 2 still re-validates byte content** between adjacent
-   structurals to reject inputs like `[1foo, 2]`. simdjson trusts
-   stage 1's structural index fully; doing the same here would
-   remove the per-value `_skip_ws` re-scan but requires stage 1 to
-   detect non-whitespace, non-structural bytes outside strings.
-3. **AVX-512 64-byte chunks** are not yet enabled on hosts that
-   support `vpternlogq`; the 32-byte NEON / AVX2 path is what we
-   measure today.
+1. **AVX-512 64-byte vectors** -- enabling native 512-bit lanes on
+   hosts with `vpternlogq` / AVX-512BW would halve Stage 1 vector
+   instruction count compared to the current 2×32-byte AVX2 path.
+2. **Padded input buffers (`SIMDJSON_PADDING`)** -- guaranteeing 64
+   readable trailing padding bytes would eliminate tail bounds checks
+   in Stage 1, Stage 2, and `OnDemand` scalar loops.
+3. **Direct tape-buffer reuse across calls** -- exposing a reusable
+   `Document` / parser workspace would amortize tape allocation when
+   parsing streams of similarly sized documents.
 
 ## When to Use GPU vs CPU
 

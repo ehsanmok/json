@@ -2,31 +2,39 @@
 
 - **Python-like API:** `loads`, `dumps`, `load`, `dump`.
 - **Pure Mojo, zero FFI on the hot path.** The default CPU parser is
-  a 64-byte branchless SIMD two-pass walker (PSHUFB-style classifier
-  with prefix-XOR escape tracking) that emits a packed `Document`
-  tape. The simdjson FFI shim is opt-in via `target='cpu-simdjson'`.
-- **One representation across CPU and GPU.** Every backend writes
-  into the same tape-backed `Document`. `Value` is a stable index
-  into that tape, so iteration is a tape walk rather than a re-parse.
-  `doc["a"]` hands back an independent value, so a nested mutation is
-  written through `doc.set_at("/a/b", v)` rather than by chaining.
+  a 64-byte branchless SIMD two-pass walker (PSHUFB-style classifier,
+  hardware CLMUL prefix-XOR escape tracking, and fused UTF-8 validation)
+  that emits a packed `Document` tape with an exact 0-ULP Eisel-Lemire
+  float parser. The simdjson FFI shim is opt-in via
+  `target='cpu-simdjson'`.
+- **Three CPU read paths over one model.** Use `loads` + `Value` for
+  DOM navigation and copy-on-write mutation (`doc.set_at("/a/b", v)`),
+  `parse_document` + `ValueRef` for borrowed tape traversal with zero
+  refcount traffic and `string_span()` zero-copy reads, or `on_demand`
+  / `on_demand_ndjson` for zero-tape scanning with chained indexing,
+  RFC 6901 JSON Pointer (`at` / `try_at`), and `.decode[T]()`.
 - **GPU acceleration.** `json.gpu.loads[target="gpu"]` runs natively on NVIDIA, AMD,
   and Apple Metal under one lean pipeline (fused structural-bitmap
   kernel plus positions-only stream compaction). Only worth it for
   files >100 MB on discrete cards.
-- **Reflection serde with no boilerplate.** `serialize_json(struct)`
+- **Reflection serde with zero-copy views.** `serialize_json(struct)`
   and `deserialize_json[T](json)` walk struct fields at compile time;
   override one type with `JsonSerializable` / `JsonDeserializable`
   without abandoning reflection for the rest. Both serialization and
   deserialization cover the scalars (including every sized integer
   width), `Optional`, `Dict[String, T]`, and lists of anything --
-  scalars, nested lists, and structs (including zero-copy
-  `BorrowedStr` fields).
+  scalars, nested lists, and structs. Use `BorrowedStr` +
+  `deserialize_json_borrowed` to borrow unescaped strings straight from
+  the input buffer, and `JsonStr`, `JsonSlice`, `JsonRef`,
+  `JsonMappedSlice`, `JsonIndexedArray`, or `ValidatedRawJson` for
+  zero-copy serialization directly into `JsonWriter`.
 - **RFC-compliant queries.** JSONPath (RFC 9535), JSON Patch
   (RFC 6902), JSON Merge Patch (RFC 7396), JSON Schema validation.
 - **A writer for the hot path.** `JsonWriter` is the buffered byte sink
-  every serializer emits into, and is public: when the shape is known
-  ahead of time, writing into it directly is the fastest route out.
+  every serializer emits into (backed by Schubfach shortest round-trip
+  `dtoa` and SIMD escape scanning), and is public: when the shape is
+  known ahead of time, writing into it directly is the fastest route
+  out.
 
 See the [API reference](https://ehsanmok.github.io/json/) for the
 full public surface; benchmark numbers and the `pixi` task list

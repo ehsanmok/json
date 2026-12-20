@@ -18,10 +18,10 @@ print(dumps(data, indent="  "))        # pretty print
 
 ## Why json
 
-- **Pure Mojo, zero FFI on the hot path.** The default CPU parser is a 64-byte branchless SIMD scan (PSHUFB-style classifier with prefix-XOR escape tracking) that emits a packed `Document` tape. The simdjson FFI shim is opt-in via `target="cpu-simdjson"`.
-- **One representation across CPU and GPU.** Every backend writes into the same tape-backed `Document`. `Value` is a stable index into that tape, so iteration is a tape walk rather than a re-parse. A parsed value converts to an owned tree the first time it is mutated, once rather than once per write, and a nested write is addressed by pointer: `doc.set_at("/a/b", v)`.
+- **Pure Mojo, zero FFI on the hot path.** The default CPU parser is a 64-byte branchless SIMD scan (PSHUFB-style classifier, hardware CLMUL prefix-XOR escape tracking, and fused UTF-8 validation) that emits a packed `Document` tape with an exact 0-ULP Eisel-Lemire float parser. The simdjson FFI shim is opt-in via `target="cpu-simdjson"`.
+- **Three CPU read modes for one representation.** Use `loads` + `Value` for ergonomic DOM access and COW mutation (`doc.set_at("/a/b", v)`), `parse_document` + `ValueRef` for zero-refcount borrowed tape traversal, or `on_demand` / `on_demand_ndjson` for zero-tape direct scanning with chained indexing, RFC 6901 JSON Pointer (`at` / `try_at`), and `.decode[T]()`.
 - **GPU that wins on big files.** [Numbers below](#performance); details in [`docs/performance.md`](./docs/performance.md).
-- **Reflection serde with no boilerplate.** `serialize_json(struct)` and `deserialize_json[T](json)` walk struct fields at compile time, no hand-written `to_json` / `from_json` needed. Custom traits (`JsonSerializable`, `JsonDeserializable`) override the default for one type without abandoning reflection for the rest.
+- **Reflection serde with no boilerplate.** `serialize_json(struct)` and `deserialize_json[T](json)` walk struct fields at compile time, no hand-written `to_json` / `from_json` needed. Use `BorrowedStr` + `deserialize_json_borrowed` for zero-copy string fields pointing directly into the input buffer, or override a single type with `JsonSerializable` / `JsonDeserializable`.
 - **Strict where it matters, lenient where it asks for it.** RFC 8259 by default; opt into comments, trailing commas, and a custom max-depth via `ParserConfig`, or tighten to I-JSON (RFC 7493) with `ParserConfig.interoperable()`.
 - **Conformance is a build gate, not a claim.** [Every standard below](#standards-conformance) is checked by a catalog or a suite that runs in `pixi run tests-cpu`, which is what CI runs on Linux and macOS.
 - **Fuzzed.** Five mozz harnesses (parser, simdjson FFI, Value access, JSONPath, NDJSON) with a differential property that simdjson and the native parser must agree on canonical `dumps` output, plus an ASan harness over the FFI and tape boundaries.
@@ -112,7 +112,7 @@ def main() raises:
     var logs   = load[format="ndjson"]("events.ndjson")  # List[Value]
 ```
 
-`json.prelude` re-exports the everyday surface (`loads`, `dumps`, `load`, `dump`, `Value`, `Null`, `ParserConfig`, `SerializerConfig`, the reflection serde shortcuts). Domain-specific surfaces (jsonpath, patch, schema, lazy, streaming, manual serde traits, simdjson FFI) stay in their own modules. Full list: [`json/prelude.mojo`](./json/prelude.mojo).
+`json.prelude` re-exports the everyday surface (`loads`, `dumps`, `load`, `dump`, `parse_document`, `on_demand`, `on_demand_ndjson`, `Value`, `Null`, `ParserConfig`, `SerializerConfig`, and the reflection serde shortcuts including `BorrowedStr` and `deserialize_json_borrowed`). Domain-specific surfaces (jsonpath, patch, schema, lazy, streaming, manual serde traits, simdjson FFI) stay in their own modules. Full list: [`json/prelude.mojo`](./json/prelude.mojo).
 
 Typed serde via compile-time reflection (no hand-written `to_json` / `from_json`), GPU parsing for big files, NDJSON, JSONPath, JSON Patch, and JSON Schema each get a dedicated worked example under [`examples/`](./examples/) -- one example per topic, indexed in [`examples/README.md`](./examples/README.md). Every example runs as part of `pixi run tests`.
 
@@ -130,39 +130,39 @@ Supported reflection field types include `Int`, `Int64`, `Bool`, `Float64`, `Flo
 
 NVIDIA / AMD / Apple all run the same lean pipeline -- a single fused kernel + positions-only stream compaction. The CPU tape adapter consumes only `gpu_result.structural` and walks the byte stream once to apply the in-string escape state machine, so no `pair_pos` array or popcount + hierarchical prefix-sum cascade is needed. GPU is only beneficial for files >100 MB on discrete cards.
 
-### CPU on x86 (Mojo native two-pass)
+### CPU on x86 (Mojo native two-pass & On-Demand)
 
-| File | Size | `parse_only` | `parse_traverse` |
-|---|---:|---:|---:|
-| `twitter.json` | 616 KB | 0.598 ms / 1.06 GB/s | 0.985 ms / 0.64 GB/s |
-| `citm_catalog.json` | 1.7 MB | 1.109 ms / 1.56 GB/s | 1.980 ms / 0.87 GB/s |
+| File | Size | `parse_only` | `parse_trav_ref` (`ValueRef`) | `ondemand_find` (`on_demand`) | `parse_traverse` (`Value`) |
+|---|---:|---:|---:|---:|---:|
+| `twitter.json` | 616 KB | 0.396 ms / 1.60 GB/s | 0.435 ms / 1.45 GB/s | 0.372 ms / 1.70 GB/s | 1.13 ms / 0.56 GB/s |
+| `citm_catalog.json` | 1.7 MB | 0.760 ms / 2.27 GB/s | 0.884 ms / 1.95 GB/s | 0.753 ms / 2.29 GB/s | 2.41 ms / 0.72 GB/s |
 
-Reproduce with `pixi run -e dev bench-cpu <file>` (3 warmup + 100 measured iterations, min-time-derived throughput). `parse_traverse` only adds a small constant on top of `parse_only` because every `Value` is a stable tape index, so traversal is a tape walk and not a re-parse. The gap to native simdjson on `parse_only` is algorithmic (no Eisel-Lemire float fast path, no AVX-512 64-byte chunks). Full breakdown in [`docs/performance.md`](./docs/performance.md).
+Reproduce with `pixi run -e dev bench-cpu <file>` (3 warmup + 100 measured iterations, min-time-derived throughput, `-D ASSERT=none`). Stage 1 fuses hardware CLMUL (`pclmulqdq` / `pmull`) prefix-XOR escape tracking with SIMD UTF-8 validation; Stage 2 emits a zero-rescan tape using an exact 0-ULP Eisel-Lemire float parser. Reach for `parse_document` + `ValueRef` when walking a full parsed document without `ArcPointer` refcount traffic, or `on_demand` / `on_demand_ndjson` when extracting selected fields with zero tape allocation. Full breakdown in [`docs/performance.md`](./docs/performance.md).
 
 ### Typed serde (read and write path)
 
 `serialize_json` and `deserialize_json` go straight between a struct
 and JSON bytes: no intermediate `Value`, no tape. Five record shapes,
-100 records each, median of seven calibrated batches on an Apple
-M-series host (`pixi run -e dev bench-serde`):
+100 records each, median of seven calibrated batches on x86
+(`pixi run -e dev bench-serde`):
 
 | Shape | Bytes | `deserialize_json` | `loads` + `Value` walk | `serialize_json` |
 |---|---:|---:|---:|---:|
-| message | 16 KB | 15.6 us | 53.2 us | 12.4 us |
-| document | 47 KB | 60.8 us | 186.0 us | 31.5 us |
-| telemetry | 43 KB | 82.0 us | 141.6 us | 117.4 us |
-| strings | 43 KB | 61.2 us | 109.6 us | 33.7 us |
-| event | 27 KB | 38.8 us | 93.5 us | 14.7 us |
+| message | 16 KB | 15.1 us | 45.2 us | 5.4 us |
+| document | 47 KB | 65.7 us | 178.4 us | 11.2 us |
+| telemetry | 43 KB | 99.6 us | 222.6 us | 104.2 us |
+| strings | 43 KB | 95.7 us | 144.7 us | 12.3 us |
+| event | 27 KB | 41.0 us | 82.3 us | 5.7 us |
 
 The middle column is what reading the same document costs if you route
 it through `loads` and pick fields off `Value` by hand -- which is the
 right tool when you are exploring a document, and the wrong one when
 you already know its shape.
 
-Telemetry is the slowest shape to write: 32 floats per record, and
-shortest round-trip float formatting is the most expensive thing this
-library does. It went from 166 to 117 us in 0.4.0 by dividing by
-constants in the Grisu2 digit loop; see
+Float formatting uses **Schubfach** (`json/dtoa.mojo`) -- shortest
+round-trip decimal output with 128-bit cached powers of 10 and zero
+fallback -- paired with 2-digit table integer formatting and SIMD
+string-escape scanning in `JsonWriter`; see
 [`docs/performance.md`](./docs/performance.md).
 
 #### Building a `Value` tree
