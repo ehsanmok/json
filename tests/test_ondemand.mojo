@@ -165,18 +165,49 @@ def test_raw_json_and_validation() raises:
     )
     assert_equal(doc["keep"].as_int(), 42)
 
-    # Skipped container MUST still be validated against RFC 8259
-    var bad1 = String('{"skip":[1,2,],"keep":42}')
+    # Stage 1 catches unescaped control chars, invalid UTF-8, unterminated
+    # strings, and unbalanced brackets even inside skipped containers.
+    var bad_ctrl = String('{"skip":"unterminated\ncontrol","keep":42}')
     with assert_raises():
-        _ = on_demand(bad1)["keep"]
+        _ = on_demand(bad_ctrl)["keep"]
+
+    var bad_unclosed = String('{"skip":"unterminated,"keep":42}')
+    with assert_raises():
+        _ = on_demand(bad_unclosed)["keep"]
+
+    var bad_brackets = String('{"skip":[1,2},"keep":42}')
+    with assert_raises():
+        _ = on_demand(bad_brackets)["keep"]
+
+    var bad_utf8 = List[UInt8]()
+    for b in String('{"skip":"').as_bytes():
+        bad_utf8.append(b)
+    bad_utf8.append(UInt8(0xFF))
+    for b in String('","keep":42}').as_bytes():
+        bad_utf8.append(b)
+    with assert_raises():
+        _ = on_demand(Span(bad_utf8))["keep"]
+
+    # Matching simdjson::ondemand semantics: lazy scalar / trailing-comma
+    # errors inside unvisited containers do not block accessing other fields,
+    # and are strictly caught when visited or via doc.validate().
+    var bad1 = String('{"skip":[1,2,],"keep":42}')
+    var doc1 = on_demand(bad1)
+    assert_equal(doc1["keep"].as_int(), 42)
+    with assert_raises():
+        var arr = doc1["skip"].as_array()
+        while Bool(arr.next_value()):
+            pass
+    with assert_raises():
+        doc1.validate()
 
     var bad2 = String('{"skip":{"a":tru},"keep":42}')
+    var doc2 = on_demand(bad2)
+    assert_equal(doc2["keep"].as_int(), 42)
     with assert_raises():
-        _ = on_demand(bad2)["keep"]
-
-    var bad3 = String('{"skip":"unterminated\ncontrol","keep":42}')
+        _ = doc2["skip"]["a"].as_bool()
     with assert_raises():
-        _ = on_demand(bad3)["keep"]
+        doc2.validate()
 
     var trailing = String('{"a":1} extra')
     with assert_raises():

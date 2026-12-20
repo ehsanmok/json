@@ -49,6 +49,7 @@ struct StructuralIndex(Copyable):
     var has_control_in_string: Bool
     var has_invalid_utf8: Bool
     var has_escape_flags: Bool
+    var has_unclosed_string: Bool
 
     def __init__(out self, capacity: Int = 0):
         self.positions = List[UInt32](capacity=capacity)
@@ -56,6 +57,7 @@ struct StructuralIndex(Copyable):
         self.has_control_in_string = False
         self.has_invalid_utf8 = False
         self.has_escape_flags = False
+        self.has_unclosed_string = False
 
     def copy(self) -> Self:
         var out = Self()
@@ -64,6 +66,7 @@ struct StructuralIndex(Copyable):
         out.has_control_in_string = self.has_control_in_string
         out.has_invalid_utf8 = self.has_invalid_utf8
         out.has_escape_flags = self.has_escape_flags
+        out.has_unclosed_string = self.has_unclosed_string
         return out^
 
     def size(self) -> Int:

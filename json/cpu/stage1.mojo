@@ -659,11 +659,13 @@ def _parse_structural_simd_into[
         index.has_control_in_string = ctrl_in_str != 0
         index.has_invalid_utf8 = utf8_err != 0
         index.has_escape_flags = can_flag_escapes
+        index.has_unclosed_string = in_string
     else:
         index.fused = False
         index.has_control_in_string = False
         index.has_invalid_utf8 = False
         index.has_escape_flags = False
+        index.has_unclosed_string = in_string
 
 
 def parse_structural_simd(input: String) -> StructuralIndex:

@@ -172,6 +172,7 @@ from .ondemand import (
     OnDemandNDJSONIter,
     OnDemandObject,
     OnDemandObjectIter,
+    OnDemandRef,
     OnDemandValue,
     on_demand,
     on_demand_ndjson,
