@@ -38,9 +38,9 @@ currently empty.
 | Component | Terms | Where to read them |
 |---|---|---|
 | `json` | MIT | `LICENSE` |
-| Mojo toolchain | Source is Apache-2.0 with LLVM Exceptions; the conda packages still declare `LicenseRef-Modular-Proprietary` and ship the Modular Community License Terms | `info/licenses/LICENSE` in the installed package |
+| Mojo toolchain | Source is Apache-2.0 with LLVM Exceptions; the conda packages still declare `LicenseRef-Modular-Proprietary` and ship the MAX License Terms | `info/licenses/LICENSE` in the installed package |
 | simdjson | Apache-2.0, linked into `libsimdjson_wrapper.so` | `NOTICE` |
-| MAX (`max-core`) | Modular Community License; GPU path only | `json/gpu/LICENSE-GPU.md` |
+| MAX (`max-core`) | MAX License; GPU path only | `json/gpu/LICENSE-GPU.md` |
 
 `json/gpu/` is the only part that needs `max-core`, and nothing on the
 CPU import graph names it. That is load-bearing rather than tidy: Mojo

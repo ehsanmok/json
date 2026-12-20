@@ -1,8 +1,8 @@
 # GPU entry points.
 #
 # Licensing: this file is MIT like the rest of the library, but using
-# it requires `max-core`, which is governed by the Modular Community
-# License. See `json/gpu/LICENSE-GPU.md`.
+# it requires `max-core`, which is governed by the MAX License.
+# See `json/gpu/LICENSE-GPU.md`.
 #
 # `loads` and `load` here take the same `target` parameter as the ones
 # in `json`, so switching backends is a change of import rather than a

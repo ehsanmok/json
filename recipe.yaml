@@ -61,7 +61,7 @@ requirements:
   # `max-core`, but nothing on the CPU import graph names `json.gpu`,
   # so a consumer who never uses the GPU path never needs the package.
   # Listing it under `run` would install it for everyone, and it is
-  # governed by the Modular Community License rather than by this
+  # governed by the MAX License rather than by this
   # project's MIT licence (see json/gpu/LICENSE-GPU.md). A constraint
   # installs nothing while still pinning the version a consumer gets if
   # they add it themselves.
@@ -82,7 +82,7 @@ about:
     - Fast CPU parsing via simdjson FFI
     - Optional GPU-accelerated parsing for large files: import
       json.gpu and add max-core to your own dependencies. That package
-      is governed by the Modular Community License, so it is opt-in and
+      is governed by the MAX License, so it is opt-in and
       is not a dependency of this one.
     - Full JSON compliance (RFC 8259)
     - JSONPath queries

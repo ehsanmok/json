@@ -5,8 +5,8 @@
 # for why that is a structural property rather than a convention.
 #
 # Licensing: the code here is MIT like the rest of the library, but
-# using it requires `max-core`, which is governed by the Modular
-# Community License. See `LICENSE-GPU.md` in this directory.
+# using it requires `max-core`, which is governed by the MAX License.
+# See `LICENSE-GPU.md` in this directory.
 #
 # - backend.mojo: `loads` / `load`, the same names and the same
 #   `target` parameter as in `json`, running on the GPU by default

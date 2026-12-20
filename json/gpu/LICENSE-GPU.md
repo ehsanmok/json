@@ -5,8 +5,8 @@ the same as the rest of the project. See `LICENSE` at the repository
 root. Nothing from Modular is copied into, bundled with, or
 redistributed by this project.
 
-**Using it requires `max-core`, which is governed by the [Modular
-Community License](https://www.modular.com/legal/community). That is
+**Using it requires `max-core`, which is governed by the [MAX
+License](https://www.modular.com/legal/max-license). That is
 not an open-source licence.** Every other part of `json` builds against
 the Mojo standard library alone; this directory imports `max.gpu`,
 `max.gpu.host`, `max.gpu.memory` and `max.gpu.primitives`, which ship
@@ -25,15 +25,15 @@ var file = load[target="gpu"]("huge.json")
 
 ```toml
 [dependencies]
-json     = { git = "https://github.com/ehsanmok/json.git", tag = "v0.4.0" }
-max-core = "==26.7"   # GPU only, Modular Community License
+json     = ">=0.5.0,<0.6"
+max-core = "==26.8"   # GPU only, MAX License
 ```
 
 `json.gpu.loads` takes the same `target` parameter as `json.loads` and
 forwards every non-GPU target to it, so switching backends is a change
 of import rather than a change of call.
 
-Read the Modular Community License before you add that line. It places
+Read the MAX License before you add that line. It places
 conditions on commercial and production use that the MIT licence on
 this code does not, and those conditions are between you and Modular.
 

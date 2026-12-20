@@ -13,8 +13,8 @@
 # `_lean` variant below is the only public scatter path.
 #
 # Licensing: MIT like the rest of this project, but building this file
-# requires `max-core`, which is governed by the Modular Community
-# License. See `json/gpu/LICENSE-GPU.md`.
+# requires `max-core`, which is governed by the MAX License.
+# See `json/gpu/LICENSE-GPU.md`.
 
 from max.gpu.host import DeviceContext, DeviceBuffer
 from max.gpu import barrier

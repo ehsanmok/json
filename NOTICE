@@ -31,14 +31,14 @@ the consumer installs and which this project does not redistribute.
 The Mojo compiler and standard library sources are published under the
 Apache License 2.0 with LLVM Exceptions, but the `mojo` and
 `mojo-compiler` conda packages as distributed today declare
-`LicenseRef-Modular-Proprietary` and ship the Modular Community
-License Terms in `info/licenses/LICENSE`. The file inside the package
-you installed is the one that governs your copy.
+`LicenseRef-Modular-Proprietary` and ship the MAX License Terms in
+`info/licenses/LICENSE`. The file inside the package you installed is
+the one that governs your copy.
 
 MAX
 ---
 
 The GPU path additionally requires `max-core`, which is governed by the
-Modular Community License, not an open-source licence. That path is
-opt-in: depending on this library installs no MAX component. See
-`json/gpu/LICENSE-GPU.md`.
+MAX License (<https://www.modular.com/legal/max-license>), not an
+open-source licence. That path is opt-in: depending on this library
+installs no MAX component. See `json/gpu/LICENSE-GPU.md`.

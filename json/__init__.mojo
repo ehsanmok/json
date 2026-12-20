@@ -56,7 +56,7 @@ doc.set("scores", scores)
 var fast = loads[target="cpu-simdjson"]('{"x": 1}')   # simdjson FFI
 
 # GPU parsing is opt-in: it needs `max-core`, which is under the
-# Modular Community License. See `json/gpu/LICENSE-GPU.md`.
+# MAX License. See `json/gpu/LICENSE-GPU.md`.
 from json.gpu import load
 var big = load[target="gpu"]("huge.json")             # GPU (>100 MB)
 

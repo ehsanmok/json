@@ -3,7 +3,7 @@
 [![CI](https://github.com/ehsanmok/json/actions/workflows/ci.yml/badge.svg)](https://github.com/ehsanmok/json/actions/workflows/ci.yml)
 [![Docs](https://github.com/ehsanmok/json/actions/workflows/docs.yaml/badge.svg)](https://ehsanmok.github.io/json/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![GPU: MAX Community License](https://img.shields.io/badge/GPU-MAX%20Community%20License-orange.svg)](json/gpu/LICENSE-GPU.md)
+[![GPU: MAX License](https://img.shields.io/badge/GPU-MAX%20License-orange.svg)](json/gpu/LICENSE-GPU.md)
 
 **High-performance JSON for Mojo** 🔥 Pure-Mojo two-pass CPU parser, GPU-accelerated parsing on NVIDIA, AMD, and Apple Metal, tape-backed `Document` shared by every backend, reflection serde with zero boilerplate, and JSONPath, JSON Pointer, JSON Patch and JSON Schema implemented against their specifications rather than approximated. The simdjson FFI shim is opt-in for the cases where you need it.
 
@@ -76,12 +76,12 @@ json = { git = "https://github.com/ehsanmok/json.git", branch = "main" }
 
 ### GPU parsing is opt-in
 
-The GPU pipeline needs `max-core`, which is governed by the [Modular Community License](https://www.modular.com/legal/community) rather than by this project's MIT licence. It is therefore not a dependency of `json`; you add it yourself:
+The GPU pipeline needs `max-core`, which is governed by the [MAX License](https://www.modular.com/legal/max-license) rather than by this project's MIT licence. It is therefore not a dependency of `json`; you add it yourself:
 
 ```toml
 [dependencies]
 json     = ">=0.5.0,<0.6"
-max-core = "==26.8"   # GPU only, Modular Community License
+max-core = "==26.8"   # GPU only, MAX License
 ```
 
 ```mojo
@@ -93,7 +93,7 @@ var file = load[target="gpu"]("huge.json")
 
 Same `loads`, same `target` parameter as `json.loads`, and every non-GPU target is forwarded to the CPU parser, so switching backends is a change of import rather than a change of call. The import has to move because `json/parser.mojo` is the one module that must never reference the GPU code: Mojo resolves an import statement wherever it appears, even inside a `comptime if` branch that is false, so a single mention there would make `max-core` a requirement of `import json` for everyone.
 
-Read the [Modular Community License](https://www.modular.com/legal/community) before you add that dependency: it places conditions on commercial and production use that MIT does not, and those are between you and Modular. See [`json/gpu/LICENSE-GPU.md`](./json/gpu/LICENSE-GPU.md).
+Read the [MAX License](https://www.modular.com/legal/max-license) before you add that dependency: it places conditions on commercial and production use that MIT does not, and those are between you and Modular. See [`json/gpu/LICENSE-GPU.md`](./json/gpu/LICENSE-GPU.md).
 
 Hardware: NVIDIA CUDA 7.0+, AMD ROCm 6+, or Apple Silicon. See [GPU compatibility](https://docs.modular.com/max/packages#gpu-compatibility).
 
@@ -250,8 +250,8 @@ The full task list, including every per-example and per-fuzz target, is in [`pix
 | Component | Terms | Where to read them |
 |---|---|---|
 | `json` | MIT | [`LICENSE`](./LICENSE) |
-| Mojo toolchain | The compiler and standard library sources are Apache-2.0 with LLVM Exceptions. The `mojo` and `mojo-compiler` conda packages you actually install still declare `LicenseRef-Modular-Proprietary` and ship the Modular Community License Terms. | `info/licenses/LICENSE` inside the installed package |
+| Mojo toolchain | The compiler and standard library sources are Apache-2.0 with LLVM Exceptions. The `mojo` and `mojo-compiler` conda packages you actually install still declare `LicenseRef-Modular-Proprietary` and ship the MAX License Terms. | `info/licenses/LICENSE` inside the installed package |
 | simdjson | Apache-2.0. `libsimdjson_wrapper.so`, which this package builds and ships, links it. | [`NOTICE`](./NOTICE) |
-| MAX (`max-core`) | **Modular Community License**, not an open-source licence. Needed only for the GPU path, never installed by depending on `json`. | [`json/gpu/LICENSE-GPU.md`](./json/gpu/LICENSE-GPU.md) |
+| MAX (`max-core`) | **[MAX License](https://www.modular.com/legal/max-license)**, not an open-source licence. Needed only for the GPU path, never installed by depending on `json`. | [`json/gpu/LICENSE-GPU.md`](./json/gpu/LICENSE-GPU.md) |
 
-The published package declares `mojo` and `simdjson` as dependencies and `max-core` only as a constraint, so installing `json` brings in nothing under the Modular Community License.
+The published package declares `mojo` and `simdjson` as dependencies and `max-core` only as a constraint, so installing `json` brings in nothing under the MAX License.

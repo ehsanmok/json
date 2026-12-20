@@ -59,12 +59,12 @@ json = { git = "https://github.com/ehsanmok/json.git", branch = "main" }
 
 ### GPU parsing is opt-in
 
-The GPU pipeline needs `max-core`, which is governed by the [Modular Community License](https://www.modular.com/legal/community) rather than MIT. It is never installed by depending on `json`; add it yourself when you need GPU acceleration on NVIDIA CUDA 7.0+, AMD ROCm 6+, or Apple Silicon:
+The GPU pipeline needs `max-core`, which is governed by the [MAX License](https://www.modular.com/legal/max-license) rather than MIT. It is never installed by depending on `json`; add it yourself when you need GPU acceleration on NVIDIA CUDA 7.0+, AMD ROCm 6+, or Apple Silicon:
 
 ```toml
 [dependencies]
 json     = ">=0.5.0,<0.6"
-max-core = "==26.8"   # GPU only, Modular Community License
+max-core = "==26.8"   # GPU only, MAX License
 ```
 
 ```mojo
@@ -74,7 +74,7 @@ var data = loads[target="gpu"](huge_json)
 var file = load[target="gpu"]("huge.json")
 ```
 
-Same `loads` and `target` parameter as `json.loads` — every non-GPU target forwards to the CPU parser, so switching backends is a change of import rather than a change of call. Read the [Modular Community License](https://www.modular.com/legal/community) before adding `max-core`.
+Same `loads` and `target` parameter as `json.loads` — every non-GPU target forwards to the CPU parser, so switching backends is a change of import rather than a change of call. Read the [MAX License](https://www.modular.com/legal/max-license) before adding `max-core`.
 
 ## Quick start
 
