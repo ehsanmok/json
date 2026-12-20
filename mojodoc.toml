@@ -1,0 +1,63 @@
+[site]
+title = "json — High-performance JSON for Mojo"
+description = "Pure-Mojo two-pass CPU JSON parser, optional GPU parsing (NVIDIA, AMD, Apple Metal), On-Demand scanner, reflection serde, JSONPath, JSON Patch, and JSON Schema 2020-12."
+repository = "https://github.com/ehsanmok/json"
+
+[theme]
+accent = "#f97316"
+mode = "auto"
+logo = "docs/logo.svg"
+favicon = "docs/logo.svg"
+footer = "MIT License · Built with mojodoc"
+
+[nav]
+order = [
+  "parser",
+  "ondemand",
+  "document",
+  "value",
+  "reflection",
+  "serialize",
+  "deserialize",
+  "config",
+  "prelude",
+  "pointer",
+  "jsonpath",
+  "patch",
+  "schema",
+  "streaming",
+  "lazy",
+  "ndjson",
+  "writer",
+  "reader",
+  "errors",
+  "cpu",
+  "gpu",
+]
+hide = [
+  "dtoa",
+  "unicode",
+  "types",
+  "cpu.pow5_table",
+  "cpu.simd_clmul",
+  "cpu.stage1_scalar",
+  "cpu.types",
+  "value.node",
+  "value.raw_ops",
+]
+links = [
+  "GitHub|https://github.com/ehsanmok/json",
+]
+
+[pages]
+dir = "docs"
+title = "Guides"
+sections = ["Start here", "Guides", "Internals"]
+
+[llms]
+enabled = true
+summary = "High-performance pure-Mojo JSON library with two-pass SIMD CPU parsing, reusable Parser workspace, zero-tape On-Demand scanning, zero-boilerplate reflection serde, JSON Pointer/Patch/Merge Patch, JSONPath, JSON Schema 2020-12, and optional NVIDIA/AMD/Apple Metal GPU parsing."
+notes = "Import everyday APIs with `from json.prelude import *` (`loads`, `dumps`, `Parser`, `parse_document`, `on_demand`, `on_demand_ndjson`, `serialize_json`, `deserialize_json`, `deserialize_json_borrowed`, `BorrowedStr`). For maximum CPU throughput, prefer `Parser` (`parse -> ValueRef`, `iterate -> OnDemandRef`) or `on_demand` over `loads` to avoid per-node `ArcPointer` refcount traffic. GPU parsing lives under `json.gpu` and requires `max-core`."
+
+[output]
+dir = "target/doc"

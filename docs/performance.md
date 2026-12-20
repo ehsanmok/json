@@ -1,3 +1,10 @@
+---
+title: Performance
+section: Internals
+order: 2
+summary: Head-to-head CPU benchmarks vs native C++ simdjson, GPU benchmarks vs cuJSON, and key optimization techniques.
+---
+
 # Performance Deep Dive
 
 This document explains why json is faster than existing parsers and the key optimizations that make it possible.
@@ -300,20 +307,26 @@ Four workloads:
   via the `ArcPointer`-backed `Value` API (`array_items` /
   `object_items` / `*_value`).
 
-### Numbers (x86 host, Mojo native v0.5.0)
+### Numbers (Sapphire Rapids x86 host, `-D ASSERT=none`, min-time GB/s)
 
-| Corpus | Size | `parse_only` (simd) | `parse_trav_ref` (`ValueRef`) | `ondemand_find` (`on_demand`) | `parse_traverse` (`Value`) |
-|---|---:|---:|---:|---:|---:|
-| `twitter.json` | 616 KB | 0.396 ms / 1.60 GB/s | 0.435 ms / 1.45 GB/s | 0.372 ms / 1.70 GB/s | 1.13 ms / 0.56 GB/s |
-| `citm_catalog.json` | 1.7 MB | 0.760 ms / 2.27 GB/s | 0.884 ms / 1.95 GB/s | 0.753 ms / 2.29 GB/s | 2.41 ms / 0.72 GB/s |
+Head-to-head comparison via `pixi run -e dev bench-cpu <file>` (3 warmup + 100 measured iterations):
 
-* `parse_trav_ref` adds only ~10-16% on top of `parse_only` because
-  `ValueRef` walks `Document.tape` with a raw borrowed pointer and
-  `string_span()` returns zero-copy slices directly into `Document.input`.
+| Corpus | Size | Workload | Before | After (Mojo native) | Native `simdjson` (`icelake` AVX-512) |
+|---|---:|---|---:|---:|---:|
+| `twitter.json` | 616 KB | `parse_only` (stateless) | 0.397 ms / 1.59 GB/s | **0.245 ms / 2.58 GB/s** (+62%) | — |
+| `twitter.json` | 616 KB | `parser_parse` (reusable `Parser`) | — | **0.237 ms / 2.66 GB/s** (+67%) | 0.122 ms / 5.19 GB/s |
+| `twitter.json` | 616 KB | `parse_trav_ref` / `parser_trav` | 0.435 ms / 1.45 GB/s | **0.279 ms / 2.27 GB/s** (+56%) | 0.176 ms / 3.59 GB/s |
+| `twitter.json` | 616 KB | `ondemand_find` / `parser_ondem` | 0.372 ms / 1.69 GB/s | **0.191 ms / 3.30 GB/s** (+95%) | 0.097 ms / 6.52 GB/s |
+| `citm_catalog.json` | 1.7 MB | `parser_parse` (reusable `Parser`) | 0.758 ms / 2.28 GB/s (stateless) | **0.611 ms / 2.83 GB/s** (+24%) | 0.334 ms / 5.17 GB/s |
+| `citm_catalog.json` | 1.7 MB | `parse_trav_ref` / `parser_trav` | 0.884 ms / 1.94 GB/s | **0.742 ms / 2.33 GB/s** (+20%) | 0.510 ms / 3.39 GB/s |
+| `citm_catalog.json` | 1.7 MB | `ondemand_find` / `parser_ondem` | 0.753 ms / 2.29 GB/s | **0.448 ms / 3.86 GB/s** (+68%) | 0.253 ms / 6.83 GB/s |
+
+* Isolated Stage-1 SIMD throughput (reusable index): **5.62 GB/s** on `twitter.json` and **6.28 GB/s** on `citm_catalog.json`.
+* `parser_trav` (`Parser.parse` + `ValueRef` full-tree walk) reaches **~63–69% of native AVX-512 C++ `simdjson` `parse_traverse`** throughput in pure Mojo.
 * `parse_traverse` pays per-node `ArcPointer` refcount and `String`
   materialization when walking through owned `Value` handles; switching
-  hot read loops to `parse_document` + `ValueRef` (or `Value.string_span()`)
-  recovers ~2.6-2.7x end-to-end throughput.
+  hot read loops to `Parser` / `parse_document` + `ValueRef` (or `Value.string_span()`)
+  recovers ~3–3.5x end-to-end throughput.
 * simdjson's `target='cpu-simdjson'` FFI shim is intentionally not
   in this table; the FFI marshalling cost dominates and it has not
   been competitive with the native Mojo path for several releases.
@@ -325,58 +338,60 @@ Four workloads:
 
 Stage 1 (structural indexing, UTF-8 validation, escape tracking):
 
-1. **PSHUFB-style nibble classifier** -- a single
-   `SIMD._dynamic_shuffle` pair plus an OR replaces the per-byte
-   `eq` chain that classified `{ } [ ] : , " \\` and whitespace.
+1. **PSHUFB nibble classifier + parallel direct quote/backslash compares** --
+   two `SIMD._dynamic_shuffle` lookups classify `{ } [ ] : ,` and whitespace
+   while `chunk.eq(0x22)` and `chunk.eq(0x5C)` run in parallel with zero
+   dependency on the shuffle chain.
 2. **Hardware CLMUL prefix-XOR (`json/cpu/simd_clmul.mojo`)** --
    uses x86 `pclmulqdq` (`llvm.x86.pclmulqdq`) and ARM64 `pmull`
    (`llvm.aarch64.neon.pmull64`) to compute the 64-bit in-string mask
    in a single instruction, with a portable 6-shift fallback on other
    targets.
-3. **Fused SIMD UTF-8 validation & escape classification
-   (`json/cpu/validate.mojo`)** -- validates UTF-8 over the same
-   64-byte chunks during Stage 1 with an ASCII fast path (`high_bit == 0`),
-   eliminating a separate validation pass over the input.
-4. **Two fast paths** -- chunks with no markers and no active
-   string state skip all bit-twiddling; chunks with no quotes /
-   backslashes and no active string emit structurals directly
-   without escape computation.
+3. **AVX-512 `vpcompressd` bit-flattening** -- uses
+   `llvm.x86.avx512.mask.compress.v16i32` (4×16 lanes, persistent
+   register base offset) on AVX-512 hosts and an 8-wide unrolled
+   branchless `tzcnt` loop on AVX2/NEON, running the 64-byte loop
+   completely branchlessly.
+4. **Fused SIMD UTF-8 validation, escape flags, and sentinel padding** --
+   validates UTF-8 (ASCII fast skip), detects control chars and unclosed
+   strings, stamps `POS_HAS_ESCAPE` on escaped quotes, and appends 4
+   sentinel slots past `out_len` in one pass.
 
-Stage 2 (zero-rescan tape emission & number parsing):
+Stage 2 (zero-rescan tape emission, flat arena & number parsing):
 
-5. **Zero-rescan Stage 2** -- Stage 1 records the complete structural
-   and pseudo-structural index, so Stage 2 walks tokens directly
-   without redundant byte-level re-scanning between values.
-6. **Zero-copy clean strings and keys** -- `TAPE_TAG_STRING` and
-   `TAPE_TAG_KEY_INLINE` store `(offset, length)` slices into
-   `Document.input`. No allocation, no `memcpy`, no
-   `string_pool` / `key_pool` append on the hot path. Only
-   strings / keys that actually contain escapes spill to the
-   side pools.
+5. **Compile-time specialized `clean_doc` walker & pre-sized buffers** --
+   `_walk_fused_impl[clean_doc: Bool]` eliminates runtime clean-doc branches,
+   pre-sizes `doc.tape`, `headers_scratch`, and the raw-pointer `_Frame`
+   stack to remove inner-loop capacity checks, and eliminates double loads
+   across `,` -> object-key transitions.
+6. **Zero-copy clean strings + flat `unescaped_buf` arena** --
+   clean strings/keys slice `Document.input` directly (`TAPE_TAG_STRING` /
+   `TAPE_TAG_KEY_INLINE`), while escaped strings/keys unescape in a single
+   SIMD pass (`validate_and_unescape_into`) straight into `Document.unescaped_buf`
+   (`TAPE_TAG_STRING_ARENA` / `TAPE_TAG_KEY_ARENA`) with zero per-string
+   heap allocations.
 7. **Exact 0-ULP Eisel-Lemire float parser (`json/cpu/number_parse.mojo`,
    `json/cpu/pow5_table.mojo`)** -- parses IEEE-754 `Float64` values in
    pure Mojo using a 128-bit `pow5` lookup table with an exact
    big-integer fallback for the rare halfway boundary cases, avoiding
    `atof` and temporary string allocations on the hot path.
-8. **SWAR 8-digit integer parser** -- 8 ASCII digit bytes loaded
-   as a `SIMD[UInt8, 8]`, multiplied by a power-of-10 vector,
-   reduced with a single `reduce_add`. Compiles to a tight NEON
-   `umlal+addv` sequence; AVX2 gets `vpmulld+horizontal sum`.
-9. **Bulk `memcpy` flush** -- when a container closes, its
-   children's headers are copied from `headers_scratch` into
-   `doc.tape` in one `memcpy` instead of one append per header.
+8. **SWAR 8-digit integer parser & inline delimiter checks** -- 8 ASCII
+   digit bytes loaded as a `SIMD[UInt8, 8]`, multiplied by a power-of-10
+   vector, reduced with a single `reduce_add`, plus fast inline checks
+   for `,` / `}` / `]` to skip structural-index reloads on dense scalars.
+9. **Reusable `Parser` workspace & Stage-1 indexed On-Demand** --
+   `Parser` reuses Stage-1, tape, scratch, stack, and arena allocations
+   across calls; `on_demand` / `Parser.iterate` skip unwanted containers
+   via a branchless dual-counter walk over the Stage-1 structural index.
 
-### What's left to close the remaining gap to C++ simdjson
+### Remaining opportunities to close the gap to AVX-512 C++ `simdjson`
 
-1. **AVX-512 64-byte vectors** -- enabling native 512-bit lanes on
-   hosts with `vpternlogq` / AVX-512BW would halve Stage 1 vector
-   instruction count compared to the current 2×32-byte AVX2 path.
+1. **Single-position string indexing** -- `simdjson` emits only the opening
+   quote per string (reducing Stage-1 output volume by ~35% on string-heavy
+   corpora like `twitter.json`).
 2. **Padded input buffers (`SIMDJSON_PADDING`)** -- guaranteeing 64
    readable trailing padding bytes would eliminate tail bounds checks
    in Stage 1, Stage 2, and `OnDemand` scalar loops.
-3. **Direct tape-buffer reuse across calls** -- exposing a reusable
-   `Document` / parser workspace would amortize tape allocation when
-   parsing streams of similarly sized documents.
 
 ## When to Use GPU vs CPU
 

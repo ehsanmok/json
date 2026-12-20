@@ -1,3 +1,10 @@
+---
+title: Architecture
+section: Internals
+order: 1
+summary: Tape-backed Document layout, standards compliance catalogs, and CPU/GPU parsing pipelines.
+---
+
 # Architecture
 
 The library is built around a single in-memory representation: a
@@ -107,16 +114,28 @@ bytes for structure.
 **Location:**
 - `json/cpu/stage1_scalar.mojo` -- byte-by-byte oracle (canonical;
   used for correctness validation of the SIMD path).
-- `json/cpu/stage1.mojo` -- 64-byte SIMD structural index with
-  PSHUFB-style nibble classification, hardware CLMUL prefix-XOR
-  (`json/cpu/simd_clmul.mojo`), and fused UTF-8 validation
-  (`json/cpu/validate.mojo`).
-- `json/cpu/stage2.mojo` -- zero-rescan index walker; emits a
-  `Document` tape using the exact 0-ULP Eisel-Lemire float parser
-  (`json/cpu/number_parse.mojo`, `json/cpu/pow5_table.mojo`) and SWAR
-  integer parsing. Strict validation for trailing commas, double
-  commas, leading zeros, missing colons, missing values, unquoted
-  keys, invalid escapes, and trailing top-level content.
+- `json/cpu/stage1.mojo` -- branchless 64-byte SIMD structural index
+  with PSHUFB-style nibble classification, parallel direct quote/backslash
+  compares, hardware CLMUL prefix-XOR (`json/cpu/simd_clmul.mojo`),
+  fused SIMD UTF-8 & control-char validation (`json/cpu/validate.mojo`),
+  AVX-512 `vpcompressd` bit-flattening (8-wide unrolled fallback on
+  AVX2/NEON), sentinel lookahead padding, and reusable
+  `parse_structural_simd_fused_into`.
+- `json/cpu/stage2.mojo` -- compile-time specialized (`clean_doc`)
+  zero-rescan index walker; emits a `Document` tape with a flat
+  `Document.unescaped_buf` arena (`TAPE_TAG_STRING_ARENA` /
+  `TAPE_TAG_KEY_ARENA`, single-pass SIMD `validate_and_unescape_into`),
+  exact 0-ULP Eisel-Lemire float parsing (`json/cpu/number_parse.mojo`,
+  `json/cpu/pow5_table.mojo`), and SWAR 8-digit integer parsing. Strict
+  validation for trailing commas, double commas, leading zeros, missing
+  colons, missing values, unquoted keys, invalid escapes, and trailing
+  top-level content.
+- `json/ondemand.mojo` -- Stage-1 indexed On-Demand cursor (`on_demand`,
+  `OnDemandRef`, `on_demand_ndjson`) with branchless dual-counter
+  container skipping matching `simdjson::ondemand` semantics.
+- `json/parser.mojo` -- reusable `Parser` workspace (`parse -> ValueRef`,
+  `iterate -> OnDemandRef`) sharing pre-allocated Stage-1, tape, scratch,
+  and arena buffers across calls.
 - `json/cpu/__init__.parse_cpu_native_tape[force_scalar=False|True]`
   -- the public CPU entry point; emits a tape-backed `Value` view (or
   a raw `Document` via `parse_document`). Default is SIMD; pass

@@ -18,8 +18,8 @@ print(dumps(data, indent="  "))        # pretty print
 
 ## Why json
 
-- **Pure Mojo, zero FFI on the hot path.** The default CPU parser is a 64-byte branchless SIMD scan (PSHUFB-style classifier, hardware CLMUL prefix-XOR escape tracking, and fused UTF-8 validation) that emits a packed `Document` tape with an exact 0-ULP Eisel-Lemire float parser. The simdjson FFI shim is opt-in via `target="cpu-simdjson"`.
-- **Three CPU read modes for one representation.** Use `loads` + `Value` for ergonomic DOM access and COW mutation (`doc.set_at("/a/b", v)`), `parse_document` + `ValueRef` for zero-refcount borrowed tape traversal, or `on_demand` / `on_demand_ndjson` for zero-tape direct scanning with chained indexing, RFC 6901 JSON Pointer (`at` / `try_at`), and `.decode[T]()`.
+- **Pure Mojo, zero FFI on the hot path.** The default CPU parser is a 64-byte SIMD two-pass parser that emits a packed `Document` tape with exact float parsing and fused UTF-8 validation — reaching up to 2.8 GB/s DOM and 3.9 GB/s On-Demand in pure Mojo. The simdjson FFI shim is opt-in via `target="cpu-simdjson"`.
+- **Flexible CPU read modes for one representation.** Use `loads` + `Value` for ergonomic DOM access and COW mutation (`doc.set_at("/a/b", v)`), `parse_document` + `ValueRef` for zero-refcount borrowed tape traversal, reusable `Parser` (`parse` / `iterate`) to reuse buffers across calls, or `on_demand` / `on_demand_ndjson` for zero-tape direct scanning with chained indexing, RFC 6901 JSON Pointer (`at` / `try_at`), and `.decode[T]()`.
 - **GPU that wins on big files.** [Numbers below](#performance); details in [`docs/performance.md`](./docs/performance.md).
 - **Reflection serde with no boilerplate.** `serialize_json(struct)` and `deserialize_json[T](json)` walk struct fields at compile time, no hand-written `to_json` / `from_json` needed. Use `BorrowedStr` + `deserialize_json_borrowed` for zero-copy string fields pointing directly into the input buffer, or override a single type with `JsonSerializable` / `JsonDeserializable`.
 - **Strict where it matters, lenient where it asks for it.** RFC 8259 by default; opt into comments, trailing commas, and a custom max-depth via `ParserConfig`, or tighten to I-JSON (RFC 7493) with `ParserConfig.interoperable()`.
@@ -112,7 +112,7 @@ def main() raises:
     var logs   = load[format="ndjson"]("events.ndjson")  # List[Value]
 ```
 
-`json.prelude` re-exports the everyday surface (`loads`, `dumps`, `load`, `dump`, `parse_document`, `on_demand`, `on_demand_ndjson`, `Value`, `Null`, `ParserConfig`, `SerializerConfig`, and the reflection serde shortcuts including `BorrowedStr` and `deserialize_json_borrowed`). Domain-specific surfaces (jsonpath, patch, schema, lazy, streaming, manual serde traits, simdjson FFI) stay in their own modules. Full list: [`json/prelude.mojo`](./json/prelude.mojo).
+`json.prelude` re-exports the everyday surface (`loads`, `dumps`, `load`, `dump`, `Parser`, `parse_document`, `on_demand`, `on_demand_ndjson`, `Value`, `Null`, `ParserConfig`, `SerializerConfig`, and the reflection serde shortcuts including `BorrowedStr` and `deserialize_json_borrowed`). Domain-specific surfaces (jsonpath, patch, schema, lazy, streaming, manual serde traits, simdjson FFI) stay in their own modules. Full list: [`json/prelude.mojo`](./json/prelude.mojo).
 
 Typed serde via compile-time reflection (no hand-written `to_json` / `from_json`), GPU parsing for big files, NDJSON, JSONPath, JSON Patch, and JSON Schema each get a dedicated worked example under [`examples/`](./examples/) -- one example per topic, indexed in [`examples/README.md`](./examples/README.md). Every example runs as part of `pixi run tests`.
 
@@ -130,14 +130,16 @@ Supported reflection field types include `Int`, `Int64`, `Bool`, `Float64`, `Flo
 
 NVIDIA / AMD / Apple all run the same lean pipeline -- a single fused kernel + positions-only stream compaction. The CPU tape adapter consumes only `gpu_result.structural` and walks the byte stream once to apply the in-string escape state machine, so no `pair_pos` array or popcount + hierarchical prefix-sum cascade is needed. GPU is only beneficial for files >100 MB on discrete cards.
 
-### CPU on x86 (Mojo native two-pass & On-Demand)
+### CPU on x86 (Mojo native vs native C++ `simdjson`)
 
-| File | Size | `parse_only` | `parse_trav_ref` (`ValueRef`) | `ondemand_find` (`on_demand`) | `parse_traverse` (`Value`) |
+Sapphire Rapids x86 (`-D ASSERT=none`, 3 warmup + 100 measured iterations, min-time-derived throughput):
+
+| File | Size | `parser_parse` (`Parser`) | `parser_trav` (`ValueRef`) | `parser_ondem` (`on_demand`) | `simdjson` (`icelake` parse / trav / ondemand) |
 |---|---:|---:|---:|---:|---:|
-| `twitter.json` | 616 KB | 0.396 ms / 1.60 GB/s | 0.435 ms / 1.45 GB/s | 0.372 ms / 1.70 GB/s | 1.13 ms / 0.56 GB/s |
-| `citm_catalog.json` | 1.7 MB | 0.760 ms / 2.27 GB/s | 0.884 ms / 1.95 GB/s | 0.753 ms / 2.29 GB/s | 2.41 ms / 0.72 GB/s |
+| `twitter.json` | 616 KB | 0.237 ms / **2.66 GB/s** | 0.279 ms / **2.27 GB/s** | 0.191 ms / **3.30 GB/s** | 5.19 / 3.59 / 6.52 GB/s |
+| `citm_catalog.json` | 1.7 MB | 0.611 ms / **2.83 GB/s** | 0.742 ms / **2.33 GB/s** | 0.448 ms / **3.86 GB/s** | 5.17 / 3.39 / 6.83 GB/s |
 
-Reproduce with `pixi run -e dev bench-cpu <file>` (3 warmup + 100 measured iterations, min-time-derived throughput, `-D ASSERT=none`). Stage 1 fuses hardware CLMUL (`pclmulqdq` / `pmull`) prefix-XOR escape tracking with SIMD UTF-8 validation; Stage 2 emits a zero-rescan tape using an exact 0-ULP Eisel-Lemire float parser. Reach for `parse_document` + `ValueRef` when walking a full parsed document without `ArcPointer` refcount traffic, or `on_demand` / `on_demand_ndjson` when extracting selected fields with zero tape allocation. Full breakdown in [`docs/performance.md`](./docs/performance.md).
+Reproduce with `pixi run -e dev bench-cpu <file>` (runs native C++ `simdjson` first, then the Mojo parser under the same protocol). Stage 1 fuses hardware CLMUL (`pclmulqdq` / `pmull`) prefix-XOR escape tracking, SIMD UTF-8 validation, and AVX-512 `vpcompressd` bit-flattening (~5.6–6.3 GB/s); Stage 2 emits a zero-rescan tape with a flat `unescaped_buf` arena, SWAR 8-digit integers, and an exact 0-ULP Eisel-Lemire float parser. Reach for `Parser` (`parse` -> `ValueRef`, `iterate` -> `OnDemandRef`), `parse_document` + `ValueRef`, or `on_demand` / `on_demand_ndjson` on hot paths; see [`docs/guides/ondemand-and-parser.md`](./docs/guides/ondemand-and-parser.md) and [`docs/performance.md`](./docs/performance.md) for the full breakdown.
 
 ### Typed serde (read and write path)
 
@@ -224,7 +226,7 @@ Common tasks (run with `pixi run [-e <env>] <task>`):
 | `tests-cpu` / `tests-gpu` / `tests-e2e` | default | Tier-specific suites |
 | `tests-asan` | dev | LLVM AddressSanitizer over the FFI and tape boundaries (Linux) -- see [`pixi.toml`](./pixi.toml). |
 | `format-check` / `format` | default / dev | `mojo format` over `json`, `tests`, `benchmark/mojo` |
-| `docs` / `docs-build` | dev | mojodoc-rendered package docstring |
+| `docs` / `docs-build` | dev | mojodoc v0.2.0 site (guides in `docs/`, API reference, and `llms.txt`) |
 | `bench-cpu` / `bench-gpu` / `bench-gpu-apple` | dev | Reproducible benches |
 | `fuzz-all` | fuzz | Every mozz harness back-to-back (parser, simdjson FFI, Value access, JSONPath, NDJSON) -- see [`fuzz/`](./fuzz/) + the `[feature.fuzz.tasks]` block in [`pixi.toml`](./pixi.toml). |
 
@@ -232,9 +234,12 @@ The full task list, including every per-example and per-fuzz target, is in [`pix
 
 ## Further reading
 
-- [API reference (mojodoc)](https://ehsanmok.github.io/json/): full public API, auto-generated from docstrings.
+- [Documentation & API reference (mojodoc)](https://ehsanmok.github.io/json/): full guides, searchable API reference, and `llms.txt`.
+- [`docs/index.md`](./docs/index.md): getting started, installation, configuration, and choosing a read path.
+- [`docs/guides/ondemand-and-parser.md`](./docs/guides/ondemand-and-parser.md): reusable `Parser`, `ValueRef`, Stage-1 indexed `on_demand`, and NDJSON streaming.
+- [`docs/guides/serde.md`](./docs/guides/serde.md): compile-time reflection serde and zero-copy `BorrowedStr` decoding.
 - [`docs/architecture.md`](./docs/architecture.md): CPU and GPU backend design, tape layout, `Value` semantics.
-- [`docs/performance.md`](./docs/performance.md): benchmark methodology, optimisation deep-dive, what's left to close the simdjson gap.
+- [`docs/performance.md`](./docs/performance.md): benchmark methodology, before/after vs `simdjson`, optimisation deep-dive.
 - [`benchmark/README.md`](./benchmark/README.md): reproducible benchmark setup.
 - [`examples/README.md`](./examples/README.md): guided tour of basic, intermediate, advanced examples.
 
