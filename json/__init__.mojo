@@ -17,12 +17,11 @@
 - **Reflection serde with no boilerplate.** `serialize_json(struct)`
   and `deserialize_json[T](json)` walk struct fields at compile time;
   override one type with `JsonSerializable` / `JsonDeserializable`
-  without abandoning reflection for the rest. Serialization covers the
-  scalars (including every sized integer width), `Optional`,
-  `Dict[String, T]`, and lists of anything -- scalars, nested lists, and
-  structs. Deserialization covers the same except lists of structs,
-  which it declines explicitly rather than guessing; implement
-  `JsonDeserializable` on the containing struct for those.
+  without abandoning reflection for the rest. Both serialization and
+  deserialization cover the scalars (including every sized integer
+  width), `Optional`, `Dict[String, T]`, and lists of anything --
+  scalars, nested lists, and structs (including zero-copy
+  `BorrowedStr` fields).
 - **RFC-compliant queries.** JSONPath (RFC 9535), JSON Patch
   (RFC 6902), JSON Merge Patch (RFC 7396), JSON Schema validation.
 - **A writer for the hot path.** `JsonWriter` is the buffered byte sink

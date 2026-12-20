@@ -1294,6 +1294,91 @@ def test_specialized_typed_lists_and_errors() raises:
     print("  test_specialized_typed_lists_and_errors passed")
 
 
+struct StructContainerBox(Defaultable, Movable):
+    var maybe_items: Optional[List[LineItem]]
+    var grid: List[List[LineItem]]
+
+    def __init__(out self):
+        self.maybe_items = None
+        self.grid = List[List[LineItem]]()
+
+
+def test_top_level_and_nested_struct_containers() raises:
+    # Top-level List[Struct]
+    var items = deserialize_json[List[LineItem]](
+        '[{"sku":"A1","qty":2},{"sku":"B2","qty":5}]'
+    )
+    assert_equal(len(items), 2)
+    assert_equal(items[0].sku, "A1")
+    assert_equal(items[0].qty, 2)
+    assert_equal(items[1].sku, "B2")
+    assert_equal(items[1].qty, 5)
+    assert_equal(
+        serialize_json(items), '[{"sku":"A1","qty":2},{"sku":"B2","qty":5}]'
+    )
+
+    # Top-level Dict[String, Struct]
+    var by_key = deserialize_json[Dict[String, LineItem]](
+        '{"first":{"sku":"X","qty":1},"second":{"sku":"Y","qty":9}}'
+    )
+    assert_equal(len(by_key), 2)
+    assert_equal(by_key["first"].sku, "X")
+    assert_equal(by_key["second"].qty, 9)
+
+    # Optional[List[Struct]] + nested List[List[Struct]]
+    var box = deserialize_json[StructContainerBox](
+        '{"maybe_items":[{"sku":"M","qty":3}],'
+        '"grid":[[{"sku":"G0","qty":0}],[{"sku":"G1","qty":1},{"sku":"G2","qty":2}]]}'
+    )
+    assert_true(Bool(box.maybe_items))
+    assert_equal(len(box.maybe_items.value()), 1)
+    assert_equal(box.maybe_items.value()[0].sku, "M")
+    assert_equal(len(box.grid), 2)
+    assert_equal(len(box.grid[1]), 2)
+    assert_equal(box.grid[1][1].sku, "G2")
+
+    var box_absent = deserialize_json[StructContainerBox]('{"grid":[]}')
+    assert_false(Bool(box_absent.maybe_items))
+    assert_equal(len(box_absent.grid), 0)
+
+    # Top-level List of borrowed structs (clean zero-copy + escaped fallback)
+    var payload = String(
+        '[{"id":1,"name":"Ada","bio":"clean"},'
+        '{"id":2,"name":"Grace","bio":"line1\\nline2"}]'
+    )
+    var span = payload.as_bytes()
+    var borrowed = deserialize_json_borrowed[
+        List[BorrowedUser[origin_of(span)]]
+    ](span)
+    assert_equal(len(borrowed), 2)
+    assert_true(borrowed[0].name.is_borrowed())
+    assert_true(borrowed[0].bio.is_borrowed())
+    assert_equal(borrowed[0].name.to_string(), "Ada")
+    assert_true(borrowed[1].name.is_borrowed())
+    assert_false(borrowed[1].bio.is_borrowed())
+    assert_equal(borrowed[1].bio.to_string(), "line1\nline2")
+
+    # Mid-container errors clean up already-materialized structs cleanly (ASan)
+    var list_err = False
+    try:
+        _ = deserialize_json[List[LineItem]](
+            '[{"sku":"ok","qty":1},{"sku":"missing_qty"}]'
+        )
+    except e:
+        list_err = "element 1:" in String(e) and "qty" in String(e)
+    assert_true(list_err)
+
+    var dict_err = False
+    try:
+        _ = deserialize_json[Dict[String, LineItem]](
+            '{"good":{"sku":"ok","qty":1},"bad":{"sku":"ok","qty":"nope"}}'
+        )
+    except e:
+        dict_err = "key 'bad':" in String(e)
+    assert_true(dict_err)
+    print("  test_top_level_and_nested_struct_containers passed")
+
+
 def main() raises:
     print("Running reflection-based serde tests...")
     print()
@@ -1379,6 +1464,7 @@ def main() raises:
     test_borrowed_str_zero_copy_and_escaped_fallback()
     test_out_of_order_escaped_duplicate_and_extra_keys()
     test_specialized_typed_lists_and_errors()
+    test_top_level_and_nested_struct_containers()
     print()
 
     print("All reflection serde tests passed!")
