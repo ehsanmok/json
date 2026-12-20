@@ -41,7 +41,7 @@ channels = [
 ]
 
 [dependencies]
-json = ">=0.4.3,<0.5"
+json = ">=0.5.0,<0.6"
 ```
 
 ```bash
@@ -63,7 +63,7 @@ The GPU pipeline needs `max-core`, which is governed by the [Modular Community L
 
 ```toml
 [dependencies]
-json     = ">=0.4.3,<0.5"
+json     = ">=0.5.0,<0.6"
 max-core = "==26.8"   # GPU only, Modular Community License
 ```
 
