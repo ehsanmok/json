@@ -20,7 +20,7 @@
 
 from std.bit import count_trailing_zeros
 from std.collections import List
-from std.memory.unsafe import pack_bits
+from std.memory.unsafe import bitcast, pack_bits
 from std.sys import simd_byte_width
 
 from .cpu.number_parse import (
@@ -266,6 +266,7 @@ struct JsonReader[origin: ImmOrigin](Movable):
 
     # --- strings -----------------------------------------------------
 
+    @always_inline
     def _scan_string(self, start: Int) -> Tuple[Int, UInt8]:
         """Find the closing quote and classify the body in one pass.
 
@@ -273,20 +274,46 @@ struct JsonReader[origin: ImmOrigin](Movable):
         there is none, together with the `STR_*` flags describing what
         the body holds.
 
-        This used to be two passes: a vector scan for the quote, then
-        `scan_string_body` over the same bytes for the flags. The
-        second pass only vectorizes at sixteen bytes or more, and keys
-        and values in real documents are shorter than that, so it
-        degenerated to three compares per byte over bytes that had
-        just been in a vector register.
-
-        The masking is what makes one pass correct. Within the block
-        that contains the closing quote, only the bytes *before* it
-        belong to this string; without the mask a control character or
-        a non-ASCII byte sitting after the quote -- the next key, the
-        rest of the document -- would set a flag for a string that does
-        not contain it, and the caller would reject a valid document.
+        Starts with a 16-byte SSE/NEON probe that resolves short keys
+        and strings (< 16 bytes) without touching wider registers,
+        using one signed-byte compare (`bitcast[int8] < 0x20`) to test
+        both control bytes (`< 0x20`) and non-ASCII (`>= 0x80`) in a
+        single instruction. Longer or escaped strings fall through to
+        the native `_BLOCK`-wide SIMD loop.
         """
+        var ptr = self.data.unsafe_ptr()
+        var n = len(self.data)
+        if start + 16 <= n:
+            var chunk16 = ptr.unsafe_load[width=16, alignment=1](start)
+            var hit16 = pack_bits[dtype=DType.uint16](
+                chunk16.eq(_QUOTE) | chunk16.eq(_BACKSLASH)
+            )
+            if hit16 != 0:
+                var off = Int(count_trailing_zeros(hit16))
+                var at = start + off
+                if ptr[unsafe_offset=at] == _QUOTE:
+                    var before = (UInt16(1) << UInt16(off)) - 1
+                    var bad = pack_bits[dtype=DType.uint16](
+                        bitcast[DType.int8, 16](chunk16).lt(Int8(0x20))
+                    )
+                    if (bad & before) == 0:
+                        return (at, 0)
+                    var ctl = pack_bits[dtype=DType.uint16](chunk16.lt(_SPACE))
+                    var non = pack_bits[dtype=DType.uint16](
+                        chunk16.ge(UInt8(0x80))
+                    )
+                    var f: UInt8 = 0
+                    if (ctl & before) != 0:
+                        f |= STR_CONTROL
+                    if (non & before) != 0:
+                        f |= STR_NON_ASCII
+                    return (at, f)
+        return self._scan_string_long(start)
+
+    @no_inline
+    def _scan_string_long(self, start: Int) -> Tuple[Int, UInt8]:
+        """Full native-width SIMD string scanner for strings >= 16 bytes,
+        strings with escapes, or strings near the end of the buffer."""
         var ptr = self.data.unsafe_ptr()
         var n = len(self.data)
         var i = start
@@ -341,23 +368,10 @@ struct JsonReader[origin: ImmOrigin](Movable):
             raise self.error("expected a string")
         return self._string_bounds_at_quote()
 
-    @always_inline
-    def _string_bounds_at_quote(mut self) raises -> Tuple[Int, Int, UInt8]:
-        """The same, for a caller that has already seen the quote.
-
-        `next_member` has to look at the byte anyway to tell a key from
-        a closing brace, so re-running the whitespace scan and
-        re-reading the byte to confirm what it just proved is work
-        nobody asked for.
+    @no_inline
+    def _validate_string_flags(self, start: Int, end: Int, flags: UInt8) raises:
+        """Cold-path validation for strings with control, non-ASCII, or escape flags.
         """
-        var start = self.pos + 1
-        var scanned = self._scan_string(start)
-        var end = scanned[0]
-        var flags = scanned[1]
-        if end < 0:
-            raise self.error_at("unterminated string", self.pos)
-        self.pos = end + 1
-
         if flags & STR_CONTROL != 0:
             var at = find_control_char(self.data, start, end)
             raise self.error_at("control character in string", at)
@@ -380,6 +394,25 @@ struct JsonReader[origin: ImmOrigin](Movable):
                 raise self.error_at("unpaired surrogate escape", err_pos)
             if code != ESC_OK:
                 raise self.error_at("invalid \\u escape", err_pos)
+
+    @always_inline
+    def _string_bounds_at_quote(mut self) raises -> Tuple[Int, Int, UInt8]:
+        """The same, for a caller that has already seen the quote.
+
+        `next_member` has to look at the byte anyway to tell a key from
+        a closing brace, so re-running the whitespace scan and
+        re-reading the byte to confirm what it just proved is work
+        nobody asked for.
+        """
+        var start = self.pos + 1
+        var scanned = self._scan_string(start)
+        var end = scanned[0]
+        var flags = scanned[1]
+        if end < 0:
+            raise self.error_at("unterminated string", self.pos)
+        self.pos = end + 1
+        if flags != 0:
+            self._validate_string_flags(start, end, flags)
         return (start, end, flags)
 
     @always_inline
@@ -404,6 +437,17 @@ struct JsonReader[origin: ImmOrigin](Movable):
         return String(unsafe_from_utf8=expanded)
 
     @always_inline
+    def read_string_bounds(mut self) raises -> Tuple[Int, Int, Bool]:
+        """Consume a JSON string and return `(start, end, escaped)` byte bounds.
+
+        Validates control bytes, escapes, and UTF-8 without allocating a
+        `String`. Clean strings (`escaped == False`) can be sliced directly
+        from `self.data[start:end]`.
+        """
+        var bounds = self._string_bounds_at_quote()
+        return (bounds[0], bounds[1], (bounds[2] & STR_ESCAPE) != 0)
+
+    @always_inline
     def read_key(mut self) raises -> KeySpan:
         """Consume an object key and its colon, without materializing it.
 
@@ -420,23 +464,72 @@ struct JsonReader[origin: ImmOrigin](Movable):
 
     @always_inline
     def key_matches[name: StaticString](self, key: KeySpan) -> Bool:
-        """Whether an unescaped key spells `name`.
+        """Whether an unescaped key spells `name`, using SWAR word loads.
 
         Takes `self` immutably and the name as a parameter, both for
         the same reason: this runs inside a comptime-unrolled loop over
         a struct's fields, and a method that could mutate the reader
         forces the compiler to reload its span and position after every
         call in that loop. With the name known at compile time the
-        length test is a comparison against a constant, which settles
-        most fields without looking at a byte.
+        length test is a comparison against a constant, and the body
+        compares 8/4/2/1-byte chunks with single word compares.
         """
         comptime wanted = name.as_bytes()
         comptime width = len(wanted)
         if key.end - key.start != width:
             return False
-        var ptr = self.data.unsafe_ptr()
-        comptime for i in range(width):
-            if ptr[unsafe_offset=key.start + i] != wanted[i]:
+        var ptr = self.data.unsafe_ptr().unsafe_offset(key.start)
+        comptime full8 = width // 8
+        comptime for i in range(full8):
+            comptime off = i * 8
+            comptime exp8 = bitcast[DType.uint64, 1](
+                SIMD[DType.uint8, 8](
+                    wanted[off],
+                    wanted[off + 1],
+                    wanted[off + 2],
+                    wanted[off + 3],
+                    wanted[off + 4],
+                    wanted[off + 5],
+                    wanted[off + 6],
+                    wanted[off + 7],
+                )
+            )
+            var got8 = bitcast[DType.uint64, 1](
+                ptr.unsafe_load[width=8, alignment=1](off)
+            )
+            if got8 != exp8:
+                return False
+        comptime rem8 = width - full8 * 8
+        comptime off8 = full8 * 8
+        comptime if rem8 >= 4:
+            comptime exp4 = bitcast[DType.uint32, 1](
+                SIMD[DType.uint8, 4](
+                    wanted[off8],
+                    wanted[off8 + 1],
+                    wanted[off8 + 2],
+                    wanted[off8 + 3],
+                )
+            )
+            var got4 = bitcast[DType.uint32, 1](
+                ptr.unsafe_load[width=4, alignment=1](off8)
+            )
+            if got4 != exp4:
+                return False
+        comptime rem4 = rem8 - (4 if rem8 >= 4 else 0)
+        comptime off4 = off8 + (4 if rem8 >= 4 else 0)
+        comptime if rem4 >= 2:
+            comptime exp2 = bitcast[DType.uint16, 1](
+                SIMD[DType.uint8, 2](wanted[off4], wanted[off4 + 1])
+            )
+            var got2 = bitcast[DType.uint16, 1](
+                ptr.unsafe_load[width=2, alignment=1](off4)
+            )
+            if got2 != exp2:
+                return False
+        comptime rem2 = rem4 - (2 if rem4 >= 2 else 0)
+        comptime off2 = off4 + (2 if rem4 >= 2 else 0)
+        comptime if rem2 == 1:
+            if ptr.unsafe_offset(off2)[] != wanted[off2]:
                 return False
         return True
 
@@ -477,35 +570,77 @@ struct JsonReader[origin: ImmOrigin](Movable):
 
     @always_inline
     def read_bool(mut self) raises -> Bool:
+        comptime _WORD_TRUE = bitcast[DType.uint32, 1](
+            SIMD[DType.uint8, 4](0x74, 0x72, 0x75, 0x65)
+        )
+        comptime _WORD_FALS = bitcast[DType.uint32, 1](
+            SIMD[DType.uint8, 4](0x66, 0x61, 0x6C, 0x73)
+        )
         var c = self.peek()
+        var n = len(self.data)
+        var ptr = self.data.unsafe_ptr()
         if c == UInt8(ord("t")):
-            self._expect_literal("true")
-            return True
+            if (
+                self.pos + 4 <= n
+                and bitcast[DType.uint32, 1](
+                    ptr.unsafe_load[width=4, alignment=1](self.pos)
+                )
+                == _WORD_TRUE
+            ):
+                self.pos += 4
+                return True
+            raise self.error("expected 'true' literal")
         if c == UInt8(ord("f")):
-            self._expect_literal("false")
-            return False
+            if (
+                self.pos + 5 <= n
+                and bitcast[DType.uint32, 1](
+                    ptr.unsafe_load[width=4, alignment=1](self.pos)
+                )
+                == _WORD_FALS
+                and ptr.unsafe_offset(self.pos + 4)[] == UInt8(0x65)
+            ):
+                self.pos += 5
+                return False
+            raise self.error("expected 'false' literal")
         raise self.error("expected a boolean")
 
+    @always_inline
     def read_null(mut self) raises:
-        self._expect_literal("null")
+        comptime _WORD_NULL = bitcast[DType.uint32, 1](
+            SIMD[DType.uint8, 4](0x6E, 0x75, 0x6C, 0x6C)
+        )
+        self.skip_ws()
+        var ptr = self.data.unsafe_ptr()
+        if (
+            self.pos + 4 <= len(self.data)
+            and bitcast[DType.uint32, 1](
+                ptr.unsafe_load[width=4, alignment=1](self.pos)
+            )
+            == _WORD_NULL
+        ):
+            self.pos += 4
+            return
+        raise self.error("expected 'null' literal")
 
     @always_inline
     def try_null(mut self) raises -> Bool:
         """Consume `null` if that is what comes next."""
+        comptime _WORD_NULL = bitcast[DType.uint32, 1](
+            SIMD[DType.uint8, 4](0x6E, 0x75, 0x6C, 0x6C)
+        )
         if self.peek() != UInt8(ord("n")):
             return False
-        self._expect_literal("null")
-        return True
-
-    def _expect_literal(mut self, literal: StaticString) raises:
-        var bytes = literal.as_bytes()
-        self.skip_ws()
-        if self.pos + len(bytes) > len(self.data):
-            raise self.error("expected '" + String(literal) + "' literal")
-        for i in range(len(bytes)):
-            if self.data[self.pos + i] != bytes[i]:
-                raise self.error("expected '" + String(literal) + "' literal")
-        self.pos += len(bytes)
+        var ptr = self.data.unsafe_ptr()
+        if (
+            self.pos + 4 <= len(self.data)
+            and bitcast[DType.uint32, 1](
+                ptr.unsafe_load[width=4, alignment=1](self.pos)
+            )
+            == _WORD_NULL
+        ):
+            self.pos += 4
+            return True
+        raise self.error("expected 'null' literal")
 
     @always_inline
     def read_int[dtype: DType](mut self) raises -> Scalar[dtype]:
@@ -676,14 +811,10 @@ struct JsonReader[origin: ImmOrigin](Movable):
             w.write_byte(UInt8(ord("]")))
         elif c == _QUOTE:
             w.write_bytes(self.read_raw_string_span())
-        elif c == UInt8(ord("t")):
-            self._expect_literal("true")
-            w.write_comptime_bytes["true"]()
-        elif c == UInt8(ord("f")):
-            self._expect_literal("false")
-            w.write_comptime_bytes["false"]()
+        elif c == UInt8(ord("t")) or c == UInt8(ord("f")):
+            w.write_bool(self.read_bool())
         elif c == UInt8(ord("n")):
-            self._expect_literal("null")
+            self.read_null()
             w.write_comptime_bytes["null"]()
         else:
             var start = self.pos

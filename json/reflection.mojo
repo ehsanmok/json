@@ -38,8 +38,10 @@ from std.builtin.rebind import downcast
 from std.collections import Optional, List, Dict
 from std.memory import MaybeUninit
 
+from .unicode import unescape_json_string_span
 from .reader import (
     JsonReader,
+    KeySpan,
     write_validated_json,
     write_validated_string_array,
 )
@@ -451,15 +453,46 @@ __extension SIMD(_JsonEmit):
             w.write_byte(UInt8(0x5D))
 
 
+trait _JsonEstimate:
+    """Fast serialized-size estimate for container types. Internal."""
+
+    def estimate_json_size(self) -> Int:
+        ...
+
+
 __extension List(_JsonEmit):
     @always_inline
     def emit_json(self, mut w: JsonWriter) raises:
-        w.write_byte(UInt8(0x5B))
-        for i in range(len(self)):
-            if i > 0:
+        var n = len(self)
+        if n == 0:
+            w.write_comptime_bytes["[]"]()
+            return
+        comptime elem_budget = _comptime_scalar_max_bytes[Self.T]()
+        comptime if elem_budget > 0:
+            w.ensure(2 + n * (elem_budget + 1))
+            w._write_byte_unchecked(UInt8(0x5B))
+            _ser_scalar_unchecked[Self.T](w, self[0])
+            for i in range(1, n):
+                w._write_byte_unchecked(UInt8(0x2C))
+                _ser_scalar_unchecked[Self.T](w, self[i])
+            w._write_byte_unchecked(UInt8(0x5D))
+        else:
+            w.write_byte(UInt8(0x5B))
+            _ser_into(w, self[0])
+            for i in range(1, n):
                 w.write_byte(UInt8(0x2C))
-            _ser_into(w, self[i])
-        w.write_byte(UInt8(0x5D))
+                _ser_into(w, self[i])
+            w.write_byte(UInt8(0x5D))
+
+
+__extension List(_JsonEstimate):
+    @always_inline
+    def estimate_json_size(self) -> Int:
+        var n = len(self)
+        if n == 0:
+            return 2
+        var per = _estimate_size(self[0]) + 1
+        return 2 + n * per
 
 
 __extension Optional(_JsonEmit):
@@ -469,6 +502,14 @@ __extension Optional(_JsonEmit):
             _ser_into(w, self.value())
         else:
             w.write_null()
+
+
+__extension Optional(_JsonEstimate):
+    @always_inline
+    def estimate_json_size(self) -> Int:
+        if self:
+            return _estimate_size(self.value())
+        return 4
 
 
 __extension Dict(_JsonEmit):
@@ -491,9 +532,146 @@ __extension Dict(_JsonEmit):
         w.write_byte(UInt8(0x7D))
 
 
+__extension Dict(_JsonEstimate):
+    @always_inline
+    def estimate_json_size(self) -> Int:
+        return 2 + len(self) * 24
+
+
 __extension Value(_JsonEmit):
     def emit_json(self, mut w: JsonWriter) raises:
         write_value(w, self)
+
+
+__extension Value(_JsonEstimate):
+    @always_inline
+    def estimate_json_size(self) -> Int:
+        return 32
+
+
+# ===================================================================
+# Borrowed zero-copy string for deserialization
+# ===================================================================
+
+
+struct BorrowedStr[o: ImmOrigin](
+    Copyable,
+    Defaultable,
+    Equatable,
+    Movable,
+    Writable,
+    _JsonEmit,
+    _JsonEstimate,
+    _JsonParse,
+):
+    """Zero-copy string view for reflected deserialization.
+
+    When decoded with `deserialize_json_borrowed[T](bytes)` from a clean
+    JSON string (no backslash escapes), this holds a direct `Span[UInt8, o]`
+    slice into the input buffer with zero heap allocation. Only when the JSON
+    string contains escapes (or when decoded through an owning path whose
+    origin does not match `Self.o`) does it materialize an owned `String`.
+    """
+
+    var _span: Span[UInt8, Self.o]
+    var _owned: String
+    var _is_owned: Bool
+
+    def __init__(out self):
+        self._span = Span[UInt8, Self.o]()
+        self._owned = String()
+        self._is_owned = True
+
+    def __init__(out self, span: Span[UInt8, Self.o]):
+        self._span = span
+        self._owned = String()
+        self._is_owned = False
+
+    def __init__(out self, var owned: String):
+        self._span = Span[UInt8, Self.o]()
+        self._owned = owned^
+        self._is_owned = True
+
+    @always_inline
+    def is_borrowed(self) -> Bool:
+        """True if backed zero-copy by the input buffer (no heap allocation)."""
+        return not self._is_owned
+
+    @always_inline
+    def as_bytes(self) -> Span[UInt8, origin_of(self)]:
+        if self._is_owned:
+            return rebind[Span[UInt8, origin_of(self)]](self._owned.as_bytes())
+        return Span[UInt8, origin_of(self)](
+            unsafe_ptr=self._span.unsafe_ptr().unsafe_origin_cast[
+                origin_of(self)
+            ](),
+            length=len(self._span),
+        )
+
+    @always_inline
+    def as_span(self) -> StringSpan[origin_of(self)]:
+        return StringSpan[origin_of(self)](unsafe_from_utf8=self.as_bytes())
+
+    @always_inline
+    def byte_length(self) -> Int:
+        if self._is_owned:
+            return self._owned.byte_length()
+        return len(self._span)
+
+    def to_string(self) -> String:
+        if self._is_owned:
+            return self._owned.copy()
+        return String(unsafe_from_utf8=self._span)
+
+    def write_to[W: Writer](self, mut writer: W):
+        writer.write(self.as_span())
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.as_span() == other.as_span()
+
+    def __eq__(self, other: String) -> Bool:
+        return self.as_span() == StringSpan(other)
+
+    def __eq__(self, other: StringLiteral) -> Bool:
+        return self.as_span() == StringSpan(other)
+
+    def __ne__(self, other: Self) -> Bool:
+        return not (self == other)
+
+    def __ne__(self, other: String) -> Bool:
+        return not (self == other)
+
+    @always_inline
+    def emit_json(self, mut w: JsonWriter) raises:
+        w.write_string_span(self.as_bytes())
+
+    @always_inline
+    def estimate_json_size(self) -> Int:
+        return self.byte_length() + 4
+
+    @staticmethod
+    @always_inline
+    def read_into[
+        ro: ImmOrigin, po: MutOrigin
+    ](mut r: JsonReader[ro], ptr: Pointer[Self, po]) raises:
+        var bounds = r.read_string_bounds()
+        var start = bounds[0]
+        var end = bounds[1]
+        var escaped = bounds[2]
+        if not escaped:
+            comptime if Span[UInt8, ro] == Span[UInt8, Self.o]:
+                var borrowed = Span[UInt8, Self.o](
+                    unsafe_ptr=r.data.unsafe_ptr()
+                    .unsafe_offset(start)
+                    .unsafe_origin_cast[Self.o](),
+                    length=end - start,
+                )
+                ptr.unsafe_write(Self(borrowed))
+                return
+            ptr.unsafe_write(Self(String(unsafe_from_utf8=r.data[start:end])))
+            return
+        var expanded = unescape_json_string_span(r.data, start, end)
+        ptr.unsafe_write(Self(String(unsafe_from_utf8=expanded)))
 
 
 # ===================================================================
@@ -529,8 +707,81 @@ __extension List(_JsonParse):
         o: ImmOrigin, po: MutOrigin
     ](mut r: JsonReader[o], ptr: Pointer[Self, po]) raises:
         comptime E = downcast[Self.T, _Base]
-        var out = List[E]()
         r.expect_array_begin()
+
+        # Fast specialized inner loops for common homogeneous scalar/string
+        # lists: avoids per-element MaybeUninit + try/except framing while
+        # preserving exact element-indexed error reporting.
+        comptime if E == Float64:
+            var out = List[Float64]()
+            var index = 0
+            if r.next_element(True):
+                out.reserve(8)
+                while True:
+                    try:
+                        out.append(r.read_float[DType.float64]())
+                    except e:
+                        raise Error(
+                            "element " + String(index) + ": " + String(e)
+                        )
+                    index += 1
+                    if not r.next_element(False):
+                        break
+            ptr.unsafe_bitcast[List[Float64]]().unsafe_write(out^)
+            return
+        elif E == Int:
+            var out = List[Int]()
+            var index = 0
+            if r.next_element(True):
+                out.reserve(8)
+                while True:
+                    try:
+                        out.append(Int(r.read_int[DType.int64]()))
+                    except e:
+                        raise Error(
+                            "element " + String(index) + ": " + String(e)
+                        )
+                    index += 1
+                    if not r.next_element(False):
+                        break
+            ptr.unsafe_bitcast[List[Int]]().unsafe_write(out^)
+            return
+        elif E == Int64:
+            var out = List[Int64]()
+            var index = 0
+            if r.next_element(True):
+                out.reserve(8)
+                while True:
+                    try:
+                        out.append(r.read_int[DType.int64]())
+                    except e:
+                        raise Error(
+                            "element " + String(index) + ": " + String(e)
+                        )
+                    index += 1
+                    if not r.next_element(False):
+                        break
+            ptr.unsafe_bitcast[List[Int64]]().unsafe_write(out^)
+            return
+        elif E == String:
+            var out = List[String]()
+            var index = 0
+            if r.next_element(True):
+                out.reserve(8)
+                while True:
+                    try:
+                        out.append(r.read_string())
+                    except e:
+                        raise Error(
+                            "element " + String(index) + ": " + String(e)
+                        )
+                    index += 1
+                    if not r.next_element(False):
+                        break
+            ptr.unsafe_bitcast[List[String]]().unsafe_write(out^)
+            return
+
+        var out = List[E]()
         var first = True
         var index = 0
         while r.next_element(first):
@@ -719,7 +970,11 @@ def serialize_json[T: AnyType, pretty: Bool = False](value: T) raises -> String:
     Raises:
         If a custom `to_json_value` raises.
     """
-    var w = JsonWriter(capacity=256)
+    var est = _estimate_size[T](value)
+    var cap = est + (est >> 2) + 64
+    if cap < 256:
+        cap = 256
+    var w = JsonWriter(capacity=cap)
     _ser_into[T](w, value)
     comptime if pretty:
         return dumps(loads(w^.finish_string()), indent="  ")
@@ -831,6 +1086,30 @@ def deserialize_json[T: _Base](json_bytes: Span[UInt8, _]) raises -> T:
         slot^.unsafe_deinit()
         raise e
     return slot^.unsafe_assume_init()
+
+
+def deserialize_json_borrowed[
+    T: _Base, o: ImmOrigin
+](json_bytes: Span[UInt8, o]) raises -> T:
+    """Read JSON bytes into a struct whose `BorrowedStr[o]` fields borrow
+    clean strings zero-copy directly from `json_bytes`.
+
+    Escaped strings transparently fall back to owning an unescaped `String`.
+
+    Parameters:
+        T: The struct type to build (may contain `BorrowedStr[o]` fields).
+        o: Origin of the backing input buffer, inferred from `json_bytes`.
+
+    Args:
+        json_bytes: The JSON text as bytes. Must outlive the returned `T`.
+
+    Returns:
+        The decoded value.
+
+    Raises:
+        If the text is not valid JSON or does not match `T`.
+    """
+    return deserialize_json[T](json_bytes)
 
 
 def deserialize_value[T: _Base](json: Value) raises -> T:
@@ -951,13 +1230,136 @@ def _ser_into[T: AnyType](mut w: JsonWriter, value: T) raises:
 
 
 @always_inline
+def _comptime_scalar_max_bytes[T: AnyType]() -> Int:
+    """Maximum encoded JSON bytes for fixed-width scalar types, or 0 for
+    variable-length / container / struct types."""
+    comptime if T == Bool:
+        return 5
+    elif T == Int8 or T == UInt8:
+        return 4
+    elif T == Int16 or T == UInt16:
+        return 6
+    elif T == Int32 or T == UInt32:
+        return 11
+    elif T == Int or T == Int64 or T == UInt or T == UInt64:
+        return 21
+    elif T == Float32 or T == Float64:
+        return 40
+    else:
+        return 0
+
+
+@always_inline
+def _ser_scalar_unchecked[T: AnyType](mut w: JsonWriter, value: T):
+    """Emit a fixed-width scalar without capacity check.
+
+    Caller MUST have ensured at least `_comptime_scalar_max_bytes[T]()` bytes.
+    """
+    comptime if T == Int:
+        w._write_int_unchecked(Int64(rebind[Int](value)))
+    elif T == Bool:
+        w._write_bool_unchecked(rebind[Bool](value))
+    elif T == Float64:
+        w._write_float_unchecked(rebind[Float64](value))
+    elif T == Int64:
+        w._write_int_unchecked(rebind[Int64](value))
+    elif T == Int32:
+        w._write_int_unchecked(Int64(rebind[Int32](value)))
+    elif T == UInt64:
+        w._write_uint_unchecked(rebind[UInt64](value))
+    elif T == UInt:
+        w._write_uint_unchecked(UInt64(rebind[UInt](value)))
+    elif T == Float32:
+        w._write_float_unchecked(Float64(rebind[Float32](value)))
+    elif T == Int16:
+        w._write_int_unchecked(Int64(rebind[Int16](value)))
+    elif T == Int8:
+        w._write_int_unchecked(Int64(rebind[Int8](value)))
+    elif T == UInt32:
+        w._write_uint_unchecked(UInt64(rebind[UInt32](value)))
+    elif T == UInt16:
+        w._write_uint_unchecked(UInt64(rebind[UInt16](value)))
+    elif T == UInt8:
+        w._write_uint_unchecked(UInt64(rebind[UInt8](value)))
+
+
+def _struct_run_budget[T: AnyType, start: Int]() -> Int:
+    """Compile-time byte budget for the contiguous fixed-size run starting
+    at field `start` up through the next variable-length field's key prefix
+    (or the closing `}` if all remaining fields are fixed scalars)."""
+    comptime field_count = reflect[T].field_count()
+    comptime field_names = reflect[T].field_names()
+    comptime field_types = reflect[T].field_types()
+    var total = 0
+    comptime for idx in range(start, field_count):
+        comptime prefix_len = field_names[idx].byte_length() + 4
+        total += prefix_len
+        comptime scalar_max = _comptime_scalar_max_bytes[field_types[idx]]()
+        comptime if scalar_max > 0:
+            total += scalar_max
+        else:
+            return total
+    return total + 1
+
+
+@always_inline
+def _estimate_size[T: AnyType](value: T) -> Int:
+    """Fast O(1)/shallow estimate of the encoded JSON byte length of `value`."""
+    comptime if T == String:
+        return rebind[String](value).byte_length() + 4
+    elif T == StaticString:
+        return rebind[StaticString](value).byte_length() + 4
+    elif T == Bool:
+        return 5
+    elif T == Float64 or T == Float32:
+        return 14
+    elif (
+        T == Int
+        or T == Int64
+        or T == Int32
+        or T == Int16
+        or T == Int8
+        or T == UInt
+        or T == UInt64
+        or T == UInt32
+        or T == UInt16
+        or T == UInt8
+    ):
+        return 8
+    elif conforms_to(T, _JsonEstimate):
+        return rebind[downcast[T, _JsonEstimate]](value).estimate_json_size()
+    elif (
+        conforms_to(T, JsonWriteable)
+        or conforms_to(T, JsonSerializable)
+        or conforms_to(T, _JsonEmit)
+    ):
+        return 32
+    elif reflect[T].is_struct():
+        comptime field_count = reflect[T].field_count()
+        comptime field_names = reflect[T].field_names()
+        comptime field_types = reflect[T].field_types()
+        var total = 2
+        comptime for idx in range(field_count):
+            comptime prefix_len = field_names[idx].byte_length() + 4
+            total += prefix_len
+            ref field = reflect[T].field_ref[idx](value)
+            total += _estimate_size[field_types[idx]](
+                rebind[field_types[idx]](field)
+            )
+        return total
+    else:
+        return 32
+
+
+@always_inline
 def _ser_struct_into[T: AnyType](mut w: JsonWriter, value: T) raises:
     """Emit a struct as an object, unrolled at compile time.
 
     The field count and names are comptime, so each field's complete
     framing prefix (`{"<name>":` for field 0, `,"<name>":` for the
     rest) is baked at compile time and emitted with unrolled word
-    stores -- zero runtime comma branches and one write per key.
+    stores. Contiguous runs of prefixes + fixed-width scalar fields
+    share a single batched `w.ensure(...)` call and write unchecked.
     """
     comptime field_count = reflect[T].field_count()
     comptime field_names = reflect[T].field_names()
@@ -967,13 +1369,30 @@ def _ser_struct_into[T: AnyType](mut w: JsonWriter, value: T) raises:
         w.write_comptime_bytes["{}"]()
     else:
         comptime for idx in range(field_count):
+            comptime starts_run = (
+                True if idx
+                == 0 else _comptime_scalar_max_bytes[field_types[idx - 1]]()
+                == 0
+            )
+            comptime if starts_run:
+                comptime budget = _struct_run_budget[T, idx]()
+                w.ensure(budget)
             comptime field_name = field_names[idx]
             comptime field_type = field_types[idx]
             comptime prefix = (('{"' if idx == 0 else ',"') + field_name + '":')
-            w.write_comptime_bytes[prefix]()
+            w._write_comptime_bytes_unchecked[prefix]()
             ref field = reflect[T].field_ref[idx](value)
-            _ser_into[field_type](w, rebind[field_type](field))
-        w.write_byte(UInt8(0x7D))
+            comptime if _comptime_scalar_max_bytes[field_type]() > 0:
+                _ser_scalar_unchecked[field_type](w, rebind[field_type](field))
+            else:
+                _ser_into[field_type](w, rebind[field_type](field))
+        comptime last_is_scalar = (
+            _comptime_scalar_max_bytes[field_types[field_count - 1]]() > 0
+        )
+        comptime if last_is_scalar:
+            w._write_byte_unchecked(UInt8(0x7D))
+        else:
+            w.write_byte(UInt8(0x7D))
 
 
 # ===================================================================
@@ -1078,10 +1497,96 @@ def _parse_struct_into[
     var seen: UInt64 = 0
 
     r.expect_object_begin()
-    var first = True
-    while r.next_member(first):
-        first = False
-        var key = r.read_key()
+
+    # Optimistic in-order fast path: when keys arrive in struct declaration
+    # order (canonical serialized JSON), match each field with one comptime
+    # SWAR compare and zero loop/dispatch overhead. Any out-of-order,
+    # escaped, unknown, or trailing key calls the @no_inline cold fallback.
+    comptime for idx in range(field_count):
+        var has_member: Bool
+        try:
+            has_member = r.next_member(idx == 0)
+        except e:
+            _destroy_written[T](target, seen)
+            raise e^
+        if not has_member:
+            _finish_missing_fields[T](target, seen)
+            return
+        var key: KeySpan
+        try:
+            key = r.read_key()
+        except e:
+            _destroy_written[T](target, seen)
+            raise e^
+        comptime field_name = field_names[idx]
+        comptime field_type = field_types[idx]
+        if not key.escaped and r.key_matches[field_name](key):
+            ref field = reflect[T].field_ref[idx](target)
+            try:
+                _parse_into[field_type](
+                    r,
+                    Pointer(to=field).unsafe_bitcast[field_type](),
+                )
+            except e:
+                _destroy_written[T](target, seen)
+                raise Error("field '" + String(field_name) + "': " + String(e))
+            seen |= UInt64(1) << UInt64(idx)
+        else:
+            _parse_struct_fallback[T](r, ptr, seen, key, True)
+            return
+
+    var has_more: Bool
+    try:
+        has_more = r.next_member(field_count == 0)
+    except e:
+        _destroy_written[T](target, seen)
+        raise e^
+    if not has_more:
+        return
+    var extra_key: KeySpan
+    try:
+        extra_key = r.read_key()
+    except e:
+        _destroy_written[T](target, seen)
+        raise e^
+    _parse_struct_fallback[T](r, ptr, seen, extra_key, True)
+
+
+@no_inline
+def _parse_struct_fallback[
+    T: AnyType, o: ImmOrigin, po: MutOrigin
+](
+    mut r: JsonReader[o],
+    ptr: Pointer[T, po],
+    var seen: UInt64,
+    var pending_key: KeySpan,
+    var has_pending: Bool,
+) raises:
+    """Cold fallback for out-of-order, escaped, duplicate, or extra keys."""
+    comptime field_count = reflect[T].field_count()
+    comptime field_names = reflect[T].field_names()
+    comptime field_types = reflect[T].field_types()
+    ref target = ptr[]
+
+    while True:
+        var key: KeySpan
+        if has_pending:
+            key = pending_key
+            has_pending = False
+        else:
+            var has_member: Bool
+            try:
+                has_member = r.next_member(False)
+            except e:
+                _destroy_written[T](target, seen)
+                raise e^
+            if not has_member:
+                break
+            try:
+                key = r.read_key()
+            except e:
+                _destroy_written[T](target, seen)
+                raise e^
         var matched = False
         comptime for idx in range(field_count):
             comptime field_name = field_names[idx]
@@ -1093,7 +1598,11 @@ def _parse_struct_into[
             ):
                 matched = True
                 if (seen >> UInt64(idx)) & 1 != 0:
-                    _ = r.skip_value()
+                    try:
+                        _ = r.skip_value()
+                    except e:
+                        _destroy_written[T](target, seen)
+                        raise e^
                 else:
                     ref field = reflect[T].field_ref[idx](target)
                     try:
@@ -1108,11 +1617,21 @@ def _parse_struct_into[
                         )
                     seen |= UInt64(1) << UInt64(idx)
         if not matched:
-            _ = r.skip_value()
+            try:
+                _ = r.skip_value()
+            except e:
+                _destroy_written[T](target, seen)
+                raise e^
 
-    # The overwhelmingly common case is that every field was present,
-    # and then there is nothing to look for. Without this the walk runs
-    # over every field of every struct in the document.
+    _finish_missing_fields[T](target, seen)
+
+
+@no_inline
+def _finish_missing_fields[T: AnyType](mut target: T, var seen: UInt64) raises:
+    """Fill absent `Optional` fields or raise on missing required fields."""
+    comptime field_count = reflect[T].field_count()
+    comptime field_names = reflect[T].field_names()
+    comptime field_types = reflect[T].field_types()
     comptime all_present = (
         UInt64.max if field_count
         >= 64 else (UInt64(1) << UInt64(field_count)) - 1
@@ -1139,6 +1658,7 @@ def _parse_struct_into[
                 )
 
 
+@no_inline
 def _destroy_written[T: AnyType](mut target: T, seen: UInt64):
     """Destroy the fields already filled, after a later one raised."""
     comptime field_types = reflect[T].field_types()

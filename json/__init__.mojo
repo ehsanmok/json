@@ -114,10 +114,12 @@ from .deserialize import (
 
 # Reflection serde (zero boilerplate).
 from .reflection import (
+    BorrowedStr,
     serialize_json,
     serialize_json_into,
     serialize_value,
     deserialize_json,
+    deserialize_json_borrowed,
     deserialize_value,
     try_deserialize_json,
     JsonWriteable,

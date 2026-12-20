@@ -1,8 +1,10 @@
 """Tests for reflection-based JSON serialization and deserialization."""
 
-from std.testing import assert_equal, assert_true, assert_raises
+from std.testing import assert_equal, assert_false, assert_true, assert_raises
 from std.collections import Optional, List, Dict
 from json import (
+    BorrowedStr,
+    deserialize_json_borrowed,
     loads,
     Value,
     Null,
@@ -1194,6 +1196,104 @@ def test_projected_reflection_views() raises:
     print("  test_projected_reflection_views passed")
 
 
+@fieldwise_init
+struct BorrowedUser[o: ImmOrigin](Copyable, Defaultable):
+    var id: Int
+    var name: BorrowedStr[Self.o]
+    var bio: BorrowedStr[Self.o]
+
+    def __init__(out self):
+        self.id = 0
+        self.name = BorrowedStr[Self.o]()
+        self.bio = BorrowedStr[Self.o]()
+
+
+def test_borrowed_str_zero_copy_and_escaped_fallback() raises:
+    var payload = String(
+        '{"id":42,"name":"Ada Lovelace","bio":"line1\\nline2"}'
+    )
+    var span = payload.as_bytes()
+    var u = deserialize_json_borrowed[BorrowedUser[origin_of(span)]](span)
+    assert_equal(u.id, 42)
+    assert_true(u.name.is_borrowed())
+    assert_equal(u.name.to_string(), "Ada Lovelace")
+    assert_true(u.name == "Ada Lovelace")
+    assert_false(u.bio.is_borrowed())
+    assert_equal(u.bio.to_string(), "line1\nline2")
+    assert_equal(
+        serialize_json(u),
+        '{"id":42,"name":"Ada Lovelace","bio":"line1\\nline2"}',
+    )
+    print("  test_borrowed_str_zero_copy_and_escaped_fallback passed")
+
+
+def test_out_of_order_escaped_duplicate_and_extra_keys() raises:
+    # Out-of-order keys
+    var p1 = deserialize_json[Point]('{"y":20,"x":10}')
+    assert_equal(p1.x, 10)
+    assert_equal(p1.y, 20)
+
+    # Extra trailing unknown key after canonical order
+    var p2 = deserialize_json[Point]('{"x":1,"y":2,"extra":[1,2,3]}')
+    assert_equal(p2.x, 1)
+    assert_equal(p2.y, 2)
+
+    # Duplicate key keeps first value
+    var p3 = deserialize_json[Point]('{"x":5,"y":6,"x":99}')
+    assert_equal(p3.x, 5)
+    assert_equal(p3.y, 6)
+
+    # Escaped key (`\u0078` == "x")
+    var p4 = deserialize_json[Point]('{"\\u0078":7,"y":8}')
+    assert_equal(p4.x, 7)
+    assert_equal(p4.y, 8)
+
+    # Out-of-order with missing optional fields
+    var o1 = deserialize_json[Config]('{"label":"hi","name":"only"}')
+    assert_equal(o1.name, "only")
+    assert_false(Bool(o1.score))
+    assert_equal(o1.label.value(), "hi")
+
+    print("  test_out_of_order_escaped_duplicate_and_extra_keys passed")
+
+
+@fieldwise_init
+struct TypedLists(Copyable, Defaultable):
+    var ints: List[Int]
+    var i64s: List[Int64]
+    var floats: List[Float64]
+    var strs: List[String]
+
+    def __init__(out self):
+        self.ints = List[Int]()
+        self.i64s = List[Int64]()
+        self.floats = List[Float64]()
+        self.strs = List[String]()
+
+
+def test_specialized_typed_lists_and_errors() raises:
+    var raw = '{"ints":[1,-2,3],"i64s":[10000000000,-5],"floats":[1.5,-2.25,0.0],"strs":["a","hello\\nworld",""]}'
+    var tl = deserialize_json[TypedLists](raw)
+    assert_equal(len(tl.ints), 3)
+    assert_equal(tl.ints[1], -2)
+    assert_equal(len(tl.i64s), 2)
+    assert_equal(tl.i64s[0], Int64(10000000000))
+    assert_equal(len(tl.floats), 3)
+    assert_equal(tl.floats[1], -2.25)
+    assert_equal(len(tl.strs), 3)
+    assert_equal(tl.strs[1], "hello\nworld")
+
+    var err_hit = False
+    try:
+        _ = deserialize_json[TypedLists](
+            '{"ints":[1,"bad"],"i64s":[],"floats":[],"strs":[]}'
+        )
+    except e:
+        err_hit = "element 1:" in String(e)
+    assert_true(err_hit)
+    print("  test_specialized_typed_lists_and_errors passed")
+
+
 def main() raises:
     print("Running reflection-based serde tests...")
     print()
@@ -1276,6 +1376,9 @@ def main() raises:
     test_zero_copy_views_and_writeable()
     test_validated_raw_views()
     test_projected_reflection_views()
+    test_borrowed_str_zero_copy_and_escaped_fallback()
+    test_out_of_order_escaped_duplicate_and_extra_keys()
+    test_specialized_typed_lists_and_errors()
     print()
 
     print("All reflection serde tests passed!")
