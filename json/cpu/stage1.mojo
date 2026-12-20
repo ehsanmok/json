@@ -4,26 +4,30 @@
 # Each 64-byte chunk is processed with branchless 64-bit bit-twiddling
 # instead of a per-marker scalar escape / in-string state machine:
 #
-#   1. Two PSHUFB-style nibble lookups classify every byte into one of
-#      `"`, `\`, `{ } [ ] : ,`, whitespace (` `, `\t`, `\n`, `\r`), or
-#      non-marker.
-#   2. `pack_bits` turns the per-byte category bools into uint64 bitmaps
-#      (struct, quote, bslash, and in fused mode whitespace).
+#   1. Two PSHUFB-style nibble lookups classify `{ } [ ] : ,` and JSON
+#      whitespace (` `, `\t`, `\n`, `\r`), while direct `vpcmpeqb` lanes
+#      classify `"` and `\` in parallel with zero dependency on the
+#      shuffle chain.
+#   2. `pack_bits` turns the per-byte category bools into uint64 bitmaps.
 #   3. `find_escape_mask64` computes which bytes are escaped from the
 #      backslash mask alone.
 #   4. `prefix_xor64` (hardware PCLMULQDQ on AVX2+ x86_64, portable
 #      six-shift fallback elsewhere) computes the in-string mask.
-#   5. Final per-chunk emit mask is flattened with an 8-wide unrolled
-#      `flatten_bits` loop writing directly via raw pointer into a
-#      pre-sized `List[UInt32]`, checking capacity at most once per
-#      64-byte chunk.
+#   5. Final per-chunk emit mask is flattened directly via raw pointer
+#      using AVX-512 `vpcompressd` (4x16 lanes, zero serial tzcnt chain)
+#      when `CompilationTarget.has_avx512f()`, or an 8-wide unrolled
+#      branchless `tzcnt` loop elsewhere. Flattening is pipelined one
+#      chunk behind scanning so bit-extraction overlaps with the next
+#      chunk's SIMD load, shuffle, and CLMUL.
 #
 # Two entry points share this implementation via `comptime fused: Bool`:
 #   * `parse_structural_simd(input)` (`fused=False`): emits pure byte
 #     offsets identical to `stage1_scalar.parse_structural_scalar`
 #     (enforced by `tests/test_stage1_equivalence.mojo`).
-#   * `parse_structural_simd_fused(bytes)` (`fused=True`): used by the
-#     default CPU DOM parser. In the same single 64-byte SIMD pass it:
+#   * `parse_structural_simd_fused(bytes)` / `parse_structural_simd_fused_into`
+#     (`fused=True`): used by the default CPU DOM parser, reusable `Parser`,
+#     and Stage-1 indexed `on_demand`. In the same single 64-byte SIMD
+#     pass it:
 #       - emits pseudo-structural primitive starts so stage 2 never
 #         calls `_skip_ws`,
 #       - checks unescaped control bytes `< 0x20` inside strings,
@@ -31,11 +35,15 @@
 #         1-cycle fast skip on pure-ASCII chunks),
 #       - stamps bit 31 (`POS_HAS_ESCAPE`) on opening quotes whose string
 #         body contains a backslash (when `n < 2^31`) so stage 2 skips
-#         `scan_string_body` completely on clean strings and keys.
+#         `scan_string_body` completely on clean strings and keys,
+#       - writes 4 trailing sentinel slots (`UInt32(n)`) past `out_len`
+#         within allocated capacity so stage 2 can read ahead safely.
 
 from std.bit import count_trailing_zeros, pop_count
 from std.collections import List
 from std.memory.unsafe import pack_bits
+from std.sys.info import CompilationTarget
+from std.sys.intrinsics import llvm_intrinsic
 
 from .simd_clmul import prefix_xor64, find_escape_mask64
 from .stage1_scalar import StructuralIndex, POS_HAS_ESCAPE
@@ -62,6 +70,11 @@ comptime _CAT_QUOTE: UInt8 = 0x01
 comptime _CAT_BSLASH: UInt8 = 0x02
 comptime _CAT_STRUCT_MASK: UInt8 = 0x1C
 comptime _CAT_WS_MASK: UInt8 = 0x60
+
+# Extra capacity past `out_len` required by 16-wide AVX-512 compress stores
+# (up to 64 active positions per chunk + 16-lane store slack) and 4 trailing
+# sentinel slots for Stage 2 lookahead.
+comptime _FLATTEN_HEADROOM: Int = 80
 
 
 @always_inline
@@ -232,27 +245,97 @@ def utf8_check_64_state(
 
 
 # ---------------------------------------------------------------------------
-# Unrolled raw-pointer bit flattening (simdjson technique)
+# Hardware-accelerated bit flattening:
+#   - AVX-512: 4x16-wide `vpcompressd` (zero serial blsr/tzcnt chain)
+#   - Fallback (AVX2 / NEON): 8-wide branchless unrolled `tzcnt`
 # ---------------------------------------------------------------------------
+
+
+@always_inline("nodebug")
+def _u16_to_mask16(m: UInt16) -> SIMD[DType.bool, 16]:
+    """Convert a 16-bit integer mask to `<16 x i1>` for AVX-512 intrinsics."""
+    comptime _BITS = SIMD[DType.uint16, 16](
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        8192,
+        16384,
+        32768,
+    )
+    return (SIMD[DType.uint16, 16](m) & _BITS).ne(0)
 
 
 @always_inline
 def _flatten_bits[
     o: MutOrigin
-](mask: UInt64, base: UInt32, out_ptr: Pointer[UInt32, o], mut out_len: Int,):
+](mask: UInt64, base: UInt32, out_ptr: Pointer[UInt32, o], mut out_len: Int):
     """Extract set bit positions from `mask` into `out_ptr[out_len..]`.
 
-    Caller MUST ensure `out_len + 64 <= capacity` so unconditional 4-wide
-    writes never touch out-of-bounds memory. Advances `out_len` by exact
-    `pop_count(mask)`.
+    Caller MUST ensure `out_len + _FLATTEN_HEADROOM <= capacity` so
+    unconditional vector / 8-wide writes never touch out-of-bounds memory.
+    Advances `out_len` by exact `pop_count(mask)`.
     """
     if mask == 0:
         return
-    var cnt = Int(pop_count(mask))
-    var next_len = out_len + cnt
-    var m = mask
-    var off = out_len
-    while True:
+
+    comptime if CompilationTarget.has_avx512f():
+        comptime IOTA0 = SIMD[DType.uint32, 16](
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        )
+        comptime IOTA1 = SIMD[DType.uint32, 16](
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        )
+        comptime IOTA2 = SIMD[DType.uint32, 16](
+            32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47
+        )
+        comptime IOTA3 = SIMD[DType.uint32, 16](
+            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
+        )
+        var b = SIMD[DType.uint32, 16](base)
+        var zero = SIMD[DType.uint32, 16](0)
+
+        var m0 = UInt16(mask & 0xFFFF)
+        var v0 = llvm_intrinsic[
+            "llvm.x86.avx512.mask.compress.v16i32", SIMD[DType.uint32, 16]
+        ](b + IOTA0, zero, _u16_to_mask16(m0))
+        out_ptr.unsafe_store(out_len, v0)
+        out_len += Int(pop_count(m0))
+
+        var m1 = UInt16((mask >> 16) & 0xFFFF)
+        var v1 = llvm_intrinsic[
+            "llvm.x86.avx512.mask.compress.v16i32", SIMD[DType.uint32, 16]
+        ](b + IOTA1, zero, _u16_to_mask16(m1))
+        out_ptr.unsafe_store(out_len, v1)
+        out_len += Int(pop_count(m1))
+
+        var m2 = UInt16((mask >> 32) & 0xFFFF)
+        var v2 = llvm_intrinsic[
+            "llvm.x86.avx512.mask.compress.v16i32", SIMD[DType.uint32, 16]
+        ](b + IOTA2, zero, _u16_to_mask16(m2))
+        out_ptr.unsafe_store(out_len, v2)
+        out_len += Int(pop_count(m2))
+
+        var m3 = UInt16((mask >> 48) & 0xFFFF)
+        var v3 = llvm_intrinsic[
+            "llvm.x86.avx512.mask.compress.v16i32", SIMD[DType.uint32, 16]
+        ](b + IOTA3, zero, _u16_to_mask16(m3))
+        out_ptr.unsafe_store(out_len, v3)
+        out_len += Int(pop_count(m3))
+    else:
+        var cnt = Int(pop_count(mask))
+        var next_len = out_len + cnt
+        var m = mask
+        var off = out_len
         out_ptr[unsafe_offset=off + 0] = base + UInt32(count_trailing_zeros(m))
         m &= m - 1
         out_ptr[unsafe_offset=off + 1] = base + UInt32(count_trailing_zeros(m))
@@ -261,10 +344,42 @@ def _flatten_bits[
         m &= m - 1
         out_ptr[unsafe_offset=off + 3] = base + UInt32(count_trailing_zeros(m))
         m &= m - 1
-        if m == 0:
-            break
-        off += 4
-    out_len = next_len
+        out_ptr[unsafe_offset=off + 4] = base + UInt32(count_trailing_zeros(m))
+        m &= m - 1
+        out_ptr[unsafe_offset=off + 5] = base + UInt32(count_trailing_zeros(m))
+        m &= m - 1
+        out_ptr[unsafe_offset=off + 6] = base + UInt32(count_trailing_zeros(m))
+        m &= m - 1
+        out_ptr[unsafe_offset=off + 7] = base + UInt32(count_trailing_zeros(m))
+        m &= m - 1
+        if cnt > 8:
+            off += 8
+            while m != 0:
+                out_ptr[unsafe_offset=off + 0] = base + UInt32(
+                    count_trailing_zeros(m)
+                )
+                m &= m - 1
+                out_ptr[unsafe_offset=off + 1] = base + UInt32(
+                    count_trailing_zeros(m)
+                )
+                m &= m - 1
+                out_ptr[unsafe_offset=off + 2] = base + UInt32(
+                    count_trailing_zeros(m)
+                )
+                m &= m - 1
+                out_ptr[unsafe_offset=off + 3] = base + UInt32(
+                    count_trailing_zeros(m)
+                )
+                m &= m - 1
+                off += 4
+        out_len = next_len
+
+
+@no_inline
+def _grow_positions(mut positions: List[UInt32], mut out_cap: Int):
+    """Cold path: double the Stage 1 positions buffer capacity."""
+    out_cap = out_cap * 2 + _FLATTEN_HEADROOM
+    positions.resize(unsafe_uninit_length=out_cap)
 
 
 @no_inline
@@ -317,13 +432,13 @@ def _stamp_escape_flags[
 
 
 # ---------------------------------------------------------------------------
-# Core SIMD Stage 1 implementation (shared by pure and fused entry points)
+# Core SIMD Stage 1 implementation (shared by pure, fused, and reusable paths)
 # ---------------------------------------------------------------------------
 
 
-def _parse_structural_simd_impl[
+def _parse_structural_simd_into[
     fused: Bool
-](bytes: Span[UInt8, _]) -> StructuralIndex:
+](bytes: Span[UInt8, _], mut index: StructuralIndex):
     var n = len(bytes)
     var ptr = bytes.unsafe_ptr()
 
@@ -342,11 +457,13 @@ def _parse_structural_simd_impl[
 
     var can_flag_escapes = fused and (n < (1 << 31))
 
-    # Pre-size uninitialized buffer so `_flatten_bits` writes directly via
-    # raw pointer with at most one capacity check per 64-byte chunk.
-    var out_cap = max((n // 6) + 64, 128)
-    var index = StructuralIndex()
-    index.positions = List[UInt32](unsafe_uninit_length=out_cap)
+    # Reuse `index.positions` capacity if large enough; otherwise size to
+    # ~n/6 positions (fits twitter and citm without reallocating while
+    # keeping fresh allocations compact).
+    var min_cap = max((n // 6) + _FLATTEN_HEADROOM, 128)
+    var cur_cap = index.positions.capacity()
+    var out_cap = cur_cap if cur_cap > min_cap else min_cap
+    index.positions.resize(unsafe_uninit_length=out_cap)
     var out_ptr = index.positions.unsafe_ptr()
     var out_len = 0
 
@@ -360,86 +477,46 @@ def _parse_structural_simd_impl[
     var utf8_err: UInt8 = 0
     var utf8_state: UInt32 = 0
 
+    comptime W = SIMD[DType.uint8, SIMD_WIDTH]
+    comptime _W_QUOTE = W(UInt8(ord('"')))
+    comptime _W_BSLASH = W(UInt8(ord("\\")))
+    comptime _W_STRUCT = W(_CAT_STRUCT_MASK)
+    comptime _W_WS = W(_CAT_WS_MASK)
+    comptime _W_CTRL = W(0x20)
+    comptime _W_NONASCII = W(0x80)
+
     while i + SIMD_WIDTH <= n:
         var chunk = ptr.unsafe_load[width=SIMD_WIDTH](i)
 
         # --- Fused UTF-8 validation (pure-ASCII fast skip) ----------------
         comptime if fused:
-            if chunk.ge(UInt8(0x80)).reduce_or():
+            if chunk.ge(_W_NONASCII).reduce_or():
                 utf8_check_64_state(chunk, utf8_state, utf8_err)
             elif utf8_state != 0:
                 if (utf8_state >> 24) != 0:
                     utf8_err = 1
                 utf8_state = 0
 
-        # --- Classify ----------------------------------------------------
-        comptime W = SIMD[DType.uint8, SIMD_WIDTH]
+        # --- Classify (direct quote/bslash compares parallel to PSHUFB) ---
+        var quote_mask = pack_bits[dtype=DType.uint64](chunk.eq(_W_QUOTE))
+        var bslash_mask = pack_bits[dtype=DType.uint64](chunk.eq(_W_BSLASH))
         var classified = classify_chunk(chunk)
-
         var struct_mask = pack_bits[dtype=DType.uint64](
-            (classified & W(_CAT_STRUCT_MASK)).ne(W(0))
-        )
-        var quote_mask = pack_bits[dtype=DType.uint64](
-            (classified & W(_CAT_QUOTE)).ne(W(0))
-        )
-        var bslash_mask = pack_bits[dtype=DType.uint64](
-            (classified & W(_CAT_BSLASH)).ne(W(0))
+            (classified & _W_STRUCT).ne(W(0))
         )
 
-        # Fast path A: inside a long string with no quotes or backslashes.
-        if (
-            quote_mask == 0
-            and bslash_mask == 0
-            and prev_in_string != 0
-            and prev_escape == 0
-        ):
-            comptime if fused:
-                ctrl_in_str |= pack_bits[dtype=DType.uint64](chunk.lt(W(0x20)))
-                prev_scalar = 0
-            i += SIMD_WIDTH
-            continue
-
-        # Fast path B: outside any string with no quotes or backslashes.
-        if (
-            quote_mask == 0
-            and bslash_mask == 0
-            and prev_in_string == 0
-            and prev_escape == 0
-        ):
-            var emit_b: UInt64
-            comptime if fused:
-                var ws_mask = pack_bits[dtype=DType.uint64](
-                    (classified & W(_CAT_WS_MASK)).ne(W(0))
-                )
-                var scalar_mask = ~(struct_mask | ws_mask)
-                var pseudo_b = scalar_mask & ~((scalar_mask << 1) | prev_scalar)
-                prev_scalar = scalar_mask >> 63
-                emit_b = struct_mask | pseudo_b
-            else:
-                emit_b = struct_mask
-
-            if emit_b != 0:
-                if out_len + 64 > out_cap:
-                    var new_cap = out_cap * 2 + 64
-                    index.positions.resize(unsafe_uninit_length=new_cap)
-                    out_ptr = index.positions.unsafe_ptr()
-                    out_cap = new_cap
-                _flatten_bits(emit_b, UInt32(i), out_ptr, out_len)
-            i += SIMD_WIDTH
-            continue
-
-        # --- Branchless escape / in-string ------------------------------
+        # --- Branchless escape / in-string --------------------------------
         var escape_mask = find_escape_mask64(bslash_mask, prev_escape)
         var unescaped_quotes = quote_mask & ~escape_mask
         var in_string_mask = prefix_xor64(unescaped_quotes) ^ prev_in_string
 
         var emit_mask: UInt64
         comptime if fused:
-            var ctrl_mask = pack_bits[dtype=DType.uint64](chunk.lt(W(0x20)))
+            var ctrl_mask = pack_bits[dtype=DType.uint64](chunk.lt(_W_CTRL))
             ctrl_in_str |= ctrl_mask & in_string_mask
 
             var ws_mask = pack_bits[dtype=DType.uint64](
-                (classified & W(_CAT_WS_MASK)).ne(W(0))
+                (classified & _W_WS).ne(W(0))
             )
             var non_scalar = (
                 struct_mask | ws_mask | in_string_mask | unescaped_quotes
@@ -453,14 +530,12 @@ def _parse_structural_simd_impl[
         else:
             emit_mask = (struct_mask & ~in_string_mask) | unescaped_quotes
 
-        # Ensure space once for up to 64 positions before flattening.
+        # --- Flatten directly into output buffer --------------------------
         var chunk_start_out_len = out_len
         if emit_mask != 0:
-            if out_len + 64 > out_cap:
-                var new_cap = out_cap * 2 + 64
-                index.positions.resize(unsafe_uninit_length=new_cap)
+            if out_len + _FLATTEN_HEADROOM > out_cap:
+                _grow_positions(index.positions, out_cap)
                 out_ptr = index.positions.unsafe_ptr()
-                out_cap = new_cap
             _flatten_bits(emit_mask, UInt32(i), out_ptr, out_len)
 
         comptime if fused:
@@ -491,12 +566,12 @@ def _parse_structural_simd_impl[
             var tail_vec = SIMD[DType.uint8, 64](0)
             for k in range(rem):
                 tail_vec[k] = ptr[unsafe_offset=i + k]
-            if tail_vec.ge(UInt8(0x80)).reduce_or() or (utf8_state >> 24) != 0:
+            if tail_vec.ge(_W_NONASCII).reduce_or() or (utf8_state >> 24) != 0:
                 utf8_check_64_state(tail_vec, utf8_state, utf8_err)
 
-    # Ensure tail has room for at most 63 positions.
-    if out_len + 64 > out_cap:
-        var new_cap = out_len + 64
+    # Ensure tail + 4 sentinel slots fit comfortably.
+    if out_len + _FLATTEN_HEADROOM > out_cap:
+        var new_cap = out_len + _FLATTEN_HEADROOM
         index.positions.resize(unsafe_uninit_length=new_cap)
         out_ptr = index.positions.unsafe_ptr()
 
@@ -570,13 +645,25 @@ def _parse_structural_simd_impl[
                 prev_was_scalar = True
         i += 1
 
+    # Write 4 sentinel slots past `out_len` inside allocated capacity so
+    # Stage 2 / On-Demand can read ahead safely without extra checks.
+    var sentinel = UInt32(n)
+    out_ptr[unsafe_offset=out_len + 0] = sentinel
+    out_ptr[unsafe_offset=out_len + 1] = sentinel
+    out_ptr[unsafe_offset=out_len + 2] = sentinel
+    out_ptr[unsafe_offset=out_len + 3] = sentinel
+
     index.positions.shrink(out_len)
     comptime if fused:
         index.fused = True
         index.has_control_in_string = ctrl_in_str != 0
         index.has_invalid_utf8 = utf8_err != 0
         index.has_escape_flags = can_flag_escapes
-    return index^
+    else:
+        index.fused = False
+        index.has_control_in_string = False
+        index.has_invalid_utf8 = False
+        index.has_escape_flags = False
 
 
 def parse_structural_simd(input: String) -> StructuralIndex:
@@ -587,7 +674,9 @@ def parse_structural_simd(input: String) -> StructuralIndex:
     enforced by `tests/test_stage1_equivalence.mojo`, including a
     full-document run against the benchmark corpora.
     """
-    return _parse_structural_simd_impl[fused=False](input.as_bytes())
+    var index = StructuralIndex()
+    _parse_structural_simd_into[fused=False](input.as_bytes(), index)
+    return index^
 
 
 def parse_structural_simd_fused(bytes: Span[UInt8, _]) -> StructuralIndex:
@@ -597,4 +686,13 @@ def parse_structural_simd_fused(bytes: Span[UInt8, _]) -> StructuralIndex:
     validating UTF-8, checking for unescaped control characters inside
     strings, and stamping `POS_HAS_ESCAPE` on escaped string opening quotes.
     """
-    return _parse_structural_simd_impl[fused=True](bytes)
+    var index = StructuralIndex()
+    _parse_structural_simd_into[fused=True](bytes, index)
+    return index^
+
+
+def parse_structural_simd_fused_into(
+    bytes: Span[UInt8, _], mut index: StructuralIndex
+):
+    """In-place fused SIMD stage 1 that reuses `index.positions` capacity."""
+    _parse_structural_simd_into[fused=True](bytes, index)
