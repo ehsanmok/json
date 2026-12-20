@@ -9,6 +9,7 @@ from json import (
     OnDemandDocument,
     loads,
     on_demand,
+    on_demand_ndjson,
 )
 
 
@@ -221,6 +222,92 @@ def test_simd_skip_on_twitter_dataset() raises:
     print("  test_simd_skip_on_twitter_dataset passed")
 
 
+def test_json_pointer_at_and_try_at() raises:
+    var payload = String(
+        '{"users":[{"name":"Ada","score":99},{"name":"Grace","score":100}],'
+        '"a/b":{"c~d":42},"":7,"scalar":true}'
+    )
+    var doc = on_demand(payload)
+
+    # Empty pointer returns root
+    assert_true(doc.at("")["scalar"].as_bool())
+    assert_true(doc.try_at("").value()["scalar"].as_bool())
+
+    # Nested object + array traversal
+    assert_equal(String(doc.at("/users/0/name").string_span()), "Ada")
+    assert_equal(doc.at("/users/1/score").as_int(), 100)
+    # Relative pointer from sub-value
+    assert_equal(String(doc["users"].at("/1/name").string_span()), "Grace")
+
+    # RFC 6901 escapes (~1 -> '/', ~0 -> '~') and empty-string key "/"
+    assert_equal(doc.at("/a~1b/c~0d").as_int(), 42)
+    assert_equal(doc.at("/").as_int(), 7)
+
+    # try_at returns None for missing keys, out-of-range/invalid indices, scalar descent
+    assert_false(Bool(doc.try_at("/users/99")))
+    assert_false(Bool(doc.try_at("/users/-1")))
+    assert_false(Bool(doc.try_at("/users/01")))
+    assert_false(Bool(doc.try_at("/users/notanumber")))
+    assert_false(Bool(doc.try_at("/missing/key")))
+    assert_false(Bool(doc.try_at("/scalar/child")))
+    assert_equal(doc.try_at("/users/0/score").value().as_int(), 99)
+
+    # at() raises on missing paths / out-of-range / scalar descent
+    with assert_raises():
+        _ = doc.at("/users/2")
+    with assert_raises():
+        _ = doc.at("/users/-1")
+    with assert_raises():
+        _ = doc.at("/missing")
+    with assert_raises():
+        _ = doc.at("/scalar/child")
+
+    # Both at() and try_at() raise on malformed JSON Pointers
+    with assert_raises():
+        _ = doc.at("users/0")
+    with assert_raises():
+        _ = doc.try_at("users/0")
+    with assert_raises():
+        _ = doc.try_at("/a~2b")
+    print("  test_json_pointer_at_and_try_at passed")
+
+
+def test_on_demand_ndjson() raises:
+    var payload = String(
+        '{"id":1,"name":"alpha","price":1.5}\n'
+        "\n"
+        "   \t  \r\n"
+        '{"id":2,"name":"beta","price":2.5}\r\n'
+        '{"id":3,"name":"gamma","price":3.5}'
+    )
+    var ids = List[Int]()
+    var names = List[String]()
+    var total: Float64 = 0.0
+    for rec in on_demand_ndjson(payload):
+        ids.append(rec["id"].as_int())
+        names.append(String(rec["name"].string_span()))
+        var item = rec.decode[Item]()
+        assert_equal(item.id, rec["id"].as_int())
+        total += item.price
+
+    assert_equal(len(ids), 3)
+    assert_equal(ids[0], 1)
+    assert_equal(ids[1], 2)
+    assert_equal(ids[2], 3)
+    assert_equal(names[0], "alpha")
+    assert_equal(names[1], "beta")
+    assert_equal(names[2], "gamma")
+    assert_equal(total, 7.5)
+
+    # Empty / whitespace-only NDJSON yields zero records
+    var empty = String("  \n\r\n\t ")
+    var count = 0
+    for _ in on_demand_ndjson(empty):
+        count += 1
+    assert_equal(count, 0)
+    print("  test_on_demand_ndjson passed")
+
+
 def main() raises:
     print("Running On-Demand API tests...")
     test_chained_indexing_and_scalars()
@@ -230,4 +317,6 @@ def main() raises:
     test_decode_bridge_and_borrowed_struct()
     test_raw_json_and_validation()
     test_simd_skip_on_twitter_dataset()
+    test_json_pointer_at_and_try_at()
+    test_on_demand_ndjson()
     print("All On-Demand API tests passed!")

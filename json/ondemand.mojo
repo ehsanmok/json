@@ -24,7 +24,9 @@ Example:
 from std.collections import Optional
 from std.memory import MaybeUninit
 
+from .cpu.validate import is_ws
 from .errors import parse_error
+from .pointer import index_value, parse_pointer
 from .reader import JsonReader, KeySpan
 from .reflection import _Base, _parse_into
 from .unicode import unescape_json_string_span
@@ -615,6 +617,106 @@ struct OnDemandValue[origin: ImmOrigin](Copyable, ImplicitlyCopyable, Movable):
         var arr = self.as_array()
         return arr.at(index)
 
+    def _step_pointer_token[
+        strict: Bool
+    ](self, token: String) raises -> Optional[OnDemandValue[Self.origin]]:
+        var r = JsonReader[Self.origin](self._data)
+        r.pos = self._start
+        r.skip_ws()
+        if r.pos >= len(self._data):
+            comptime if strict:
+                raise parse_error(
+                    "JSON Pointer token '" + token + "' hit end of input",
+                    self._data,
+                    r.pos,
+                )
+            return None
+        var c = self._data[r.pos]
+        if c == UInt8(ord("{")):
+            r.expect_object_begin()
+            var wanted = token.as_bytes()
+            var first = True
+            while r.next_member(first):
+                first = False
+                var k = r.read_key()
+                r.skip_ws()
+                var val_start = r.pos
+                if _key_matches_span(self._data, k, wanted):
+                    return OnDemandValue[Self.origin](self._data, val_start)
+                _ = r.skip_value()
+            comptime if strict:
+                raise parse_error(
+                    "JSON Pointer field '" + token + "' not found",
+                    self._data,
+                    self._start,
+                )
+            return None
+        if c == UInt8(ord("[")):
+            var idx: Int
+            comptime if strict:
+                idx = index_value(token)
+            else:
+                try:
+                    idx = index_value(token)
+                except:
+                    return None
+            r.expect_array_begin()
+            var first = True
+            var cur = 0
+            while r.next_element(first):
+                first = False
+                r.skip_ws()
+                var elem_start = r.pos
+                if cur == idx:
+                    return OnDemandValue[Self.origin](self._data, elem_start)
+                _ = r.skip_value()
+                cur += 1
+            comptime if strict:
+                raise Error(
+                    "JSON Pointer array index out of range: "
+                    + token
+                    + " (length "
+                    + String(cur)
+                    + ")"
+                )
+            return None
+        comptime if strict:
+            raise parse_error(
+                "JSON Pointer cannot descend into scalar at token '"
+                + token
+                + "'",
+                self._data,
+                r.pos,
+            )
+        return None
+
+    def at(self, pointer: String) raises -> OnDemandValue[Self.origin]:
+        """Resolve an RFC 6901 JSON Pointer from this value without building a
+        DOM tape."""
+        var tokens = parse_pointer(pointer)
+        var current = self
+        for i in range(len(tokens)):
+            current = current._step_pointer_token[True](tokens[i]).value()
+        return current
+
+    def try_at(
+        self, pointer: String
+    ) raises -> Optional[OnDemandValue[Self.origin]]:
+        """Resolve an RFC 6901 JSON Pointer, returning `None` if the target
+        does not exist.
+
+        Raises if `pointer` itself is malformed (missing leading `/` or
+        invalid `~` escape) or if traversed JSON is malformed.
+        """
+        var tokens = parse_pointer(pointer)
+        var current = self
+        for i in range(len(tokens)):
+            var nxt = current._step_pointer_token[False](tokens[i])
+            if not nxt:
+                return None
+            current = nxt.value()
+        return current
+
     def __iter__(self) raises -> OnDemandArrayIter[Self.origin]:
         """Iterate elements of a JSON array directly (`for item in doc['items']:`).
         """
@@ -701,6 +803,18 @@ struct OnDemandDocument[origin: ImmOrigin](
         return self.root()[index]
 
     @always_inline
+    def at(self, pointer: String) raises -> OnDemandValue[Self.origin]:
+        """Resolve an RFC 6901 JSON Pointer against the root value."""
+        return self.root().at(pointer)
+
+    @always_inline
+    def try_at(
+        self, pointer: String
+    ) raises -> Optional[OnDemandValue[Self.origin]]:
+        """Resolve an RFC 6901 JSON Pointer, returning `None` when absent."""
+        return self.root().try_at(pointer)
+
+    @always_inline
     def __iter__(self) raises -> OnDemandArrayIter[Self.origin]:
         return self.root().__iter__()
 
@@ -779,3 +893,88 @@ def on_demand[o: ImmOrigin](ref[o] s: String) -> OnDemandDocument[o]:
 def on_demand[o: ImmOrigin](s: StringSpan[o]) -> OnDemandDocument[o]:
     """Create a zero-copy `OnDemandDocument` borrowing a `StringSpan`."""
     return OnDemandDocument[o](s.as_bytes())
+
+
+struct OnDemandNDJSONIter[origin: ImmOrigin](Copyable, Iterator, Movable):
+    """Zero-copy iterator over newline-delimited JSON (NDJSON).
+
+    Yields one `OnDemandDocument[origin]` slice per non-empty,
+    non-whitespace-only line without allocating line strings or building
+    DOM tapes.
+    """
+
+    comptime Element = OnDemandDocument[Self.origin]
+
+    var _data: Span[UInt8, Self.origin]
+    var _pos: Int
+
+    @always_inline
+    def __init__(out self, data: Span[UInt8, Self.origin]):
+        self._data = data
+        self._pos = 0
+
+    @always_inline
+    def __iter__(self) -> Self:
+        return self.copy()
+
+    def _next_line_bounds(self) -> Tuple[Int, Int, Int]:
+        """Return `(line_start, line_end, next_pos)` for the next non-blank
+        line, or `(-1, -1, n)` when exhausted."""
+        var n = len(self._data)
+        var ptr = self._data.unsafe_ptr()
+        var i = self._pos
+        while i < n:
+            var line_start = i
+            while i < n and ptr[unsafe_offset=i] != UInt8(0x0A):
+                i += 1
+            var line_end = i
+            var next_pos = i + 1 if i < n else n
+            if line_end > line_start and ptr[
+                unsafe_offset=line_end - 1
+            ] == UInt8(0x0D):
+                line_end -= 1
+            var j = line_start
+            while j < line_end and is_ws(ptr[unsafe_offset=j]):
+                j += 1
+            if j < line_end:
+                return (line_start, line_end, next_pos)
+            i = next_pos
+        return (-1, -1, n)
+
+    @always_inline
+    def __has_next__(self) -> Bool:
+        return self._next_line_bounds()[0] >= 0
+
+    def __next__(
+        mut self,
+    ) raises StopIteration -> OnDemandDocument[Self.origin]:
+        var b = self._next_line_bounds()
+        self._pos = b[2]
+        if b[0] < 0:
+            raise StopIteration()
+        return OnDemandDocument[Self.origin](self._data[b[0] : b[1]])
+
+
+@always_inline
+def on_demand_ndjson[
+    o: ImmOrigin
+](bytes: Span[UInt8, o]) -> OnDemandNDJSONIter[o]:
+    """Create a zero-copy NDJSON iterator over raw UTF-8 bytes."""
+    return OnDemandNDJSONIter[o](bytes)
+
+
+@always_inline
+def on_demand_ndjson[o: ImmOrigin](ref[o] s: String) -> OnDemandNDJSONIter[o]:
+    """Create a zero-copy NDJSON iterator borrowing a `String`."""
+    return OnDemandNDJSONIter[o](
+        Span[UInt8, o](
+            unsafe_ptr=s.unsafe_ptr().unsafe_origin_cast[o](),
+            length=s.byte_length(),
+        )
+    )
+
+
+@always_inline
+def on_demand_ndjson[o: ImmOrigin](s: StringSpan[o]) -> OnDemandNDJSONIter[o]:
+    """Create a zero-copy NDJSON iterator borrowing a `StringSpan`."""
+    return OnDemandNDJSONIter[o](s.as_bytes())

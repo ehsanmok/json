@@ -162,10 +162,12 @@ from .ondemand import (
     OnDemandArrayIter,
     OnDemandDocument,
     OnDemandField,
+    OnDemandNDJSONIter,
     OnDemandObject,
     OnDemandObjectIter,
     OnDemandValue,
     on_demand,
+    on_demand_ndjson,
 )
 from .streaming import StreamingParser, ArrayStreamingParser
 
