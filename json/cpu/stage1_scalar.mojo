@@ -23,6 +23,12 @@ from std.collections import List
 # ---------------------------------------------------------------------------
 
 
+# Bit 31 flag stamped on opening-quote entries in `positions` by fused
+# stage 1 when the string body contains a backslash (`\`) and `n < 2^31`.
+comptime POS_HAS_ESCAPE: UInt32 = 0x8000_0000
+comptime POS_OFFSET_MASK: UInt32 = 0x7FFF_FFFF
+
+
 struct StructuralIndex(Copyable):
     """Sorted list of structural-character offsets in the input.
 
@@ -31,17 +37,33 @@ struct StructuralIndex(Copyable):
 
     Stage 2 traverses the positions in order; each position points at a
     char in `{ } [ ] : , "` outside of any string literal (with both
-    opening and closing quotes recorded).
+    opening and closing quotes recorded). When produced by fused SIMD
+    stage 1 (`fused == True`), `positions` also includes pseudo-structural
+    primitive starts so stage 2 needs zero whitespace scanning, and
+    opening quotes carry `POS_HAS_ESCAPE` in bit 31 when `has_escape_flags`
+    is set.
     """
 
     var positions: List[UInt32]
+    var fused: Bool
+    var has_control_in_string: Bool
+    var has_invalid_utf8: Bool
+    var has_escape_flags: Bool
 
     def __init__(out self, capacity: Int = 0):
         self.positions = List[UInt32](capacity=capacity)
+        self.fused = False
+        self.has_control_in_string = False
+        self.has_invalid_utf8 = False
+        self.has_escape_flags = False
 
     def copy(self) -> Self:
         var out = Self()
         out.positions = self.positions.copy()
+        out.fused = self.fused
+        out.has_control_in_string = self.has_control_in_string
+        out.has_invalid_utf8 = self.has_invalid_utf8
+        out.has_escape_flags = self.has_escape_flags
         return out^
 
     def size(self) -> Int:

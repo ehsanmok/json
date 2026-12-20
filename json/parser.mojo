@@ -7,7 +7,7 @@ from std.memory import unsafe_memcpy, ArcPointer
 from .value import Value, Null, make_view_value
 from .serialize import dumps
 from .cpu import SimdjsonTape
-from .cpu import parse_cpu_native_tape
+from .cpu import parse_cpu_native_tape, parse_cpu_native_bytes
 from .cpu.validate import is_valid_utf8
 from .document import Document
 from .types import JSONInput, JSONResult
@@ -215,9 +215,12 @@ def loads[target: StaticString = "cpu"](bytes: Span[UInt8, _]) raises -> Value:
     Example:
         var data = loads(buffer.as_bytes()).
     """
-    if not is_valid_utf8(bytes):
-        raise Error("invalid UTF-8 in input")
-    return _loads_value[target](String(unsafe_from_utf8=bytes))
+    comptime if target == "cpu":
+        return parse_cpu_native_bytes(bytes)
+    else:
+        if not is_valid_utf8(bytes):
+            raise Error("invalid UTF-8 in input")
+        return _loads_value[target](String(unsafe_from_utf8=bytes))
 
 
 def loads[
@@ -241,6 +244,13 @@ def loads[
     Returns:
         Parsed Value.
     """
+    comptime if target == "cpu":
+        if (
+            not config.allow_comments
+            and not config.allow_trailing_comma
+            and not config.ijson
+        ):
+            return parse_cpu_native_bytes(bytes, max_depth=config.max_depth)
     if not is_valid_utf8(bytes):
         raise Error("invalid UTF-8 in input")
     return loads[target](String(unsafe_from_utf8=bytes), config)

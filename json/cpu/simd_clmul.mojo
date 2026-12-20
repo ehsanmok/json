@@ -45,11 +45,12 @@
 #      `follows_escape` to keep only positions that actually follow a
 #      backslash.
 
+from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
 
 # ---------------------------------------------------------------------------
-# Software prefix-XOR (six shifts).
+# Prefix-XOR: hardware CLMUL when available, six-shift portable fallback.
 # ---------------------------------------------------------------------------
 
 
@@ -57,20 +58,26 @@ from std.sys.intrinsics import llvm_intrinsic
 def prefix_xor64(x: UInt64) -> UInt64:
     """Per-bit prefix XOR over 64 bits.
 
-    Equivalent to `clmul(x, ~UInt64(0)).low_64()` (one PCLMULQDQ on x86
-    or one PMULL on ARM64 with CLMUL). The shift-based form below
-    compiles to six `xor`+`shl` pairs, ~6 cycles on a modern OoO core
-    -- well within the per-chunk budget for 64-byte stage 1 work
-    units, and free of any ISA feature gating.
+    Uses hardware `pclmulqdq` (`clmul(x, ~0)`) on x86_64 targets with
+    AVX2+ (every Haswell/Zen+ CPU supports PCLMULQDQ), falling back to
+    the branchless six-shift Hillis-Steele scan elsewhere.
     """
-    var r = x
-    r ^= r << 1
-    r ^= r << 2
-    r ^= r << 4
-    r ^= r << 8
-    r ^= r << 16
-    r ^= r << 32
-    return r
+    comptime if CompilationTarget.has_avx2():
+        var a = SIMD[DType.int64, 2](Int64(x), 0)
+        var b = SIMD[DType.int64, 2](-1, 0)
+        var res = llvm_intrinsic["llvm.x86.pclmulqdq", SIMD[DType.int64, 2]](
+            a, b, Int8(0)
+        )
+        return UInt64(res[0])
+    else:
+        var r = x
+        r ^= r << 1
+        r ^= r << 2
+        r ^= r << 4
+        r ^= r << 8
+        r ^= r << 16
+        r ^= r << 32
+        return r
 
 
 # ---------------------------------------------------------------------------

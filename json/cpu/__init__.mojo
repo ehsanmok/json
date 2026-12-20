@@ -56,8 +56,22 @@ from .stage1_scalar import (
     parse_structural_scalar,
     StructuralIndex,
 )
-from .stage1 import parse_structural_simd
-from .stage2 import parse_two_pass_tape
+from .stage1 import parse_structural_simd, parse_structural_simd_fused
+from .stage2 import parse_two_pass_tape, parse_bytes_to_document
+
+
+def parse_cpu_native_bytes(
+    bytes: Span[UInt8, _], max_depth: Int = 0
+) raises -> Value:
+    """Single-pass fused SIMD parse directly from raw bytes into a `Value`.
+
+    Validates UTF-8 during stage 1 before constructing the document's owned
+    `String`, avoiding a redundant full-input UTF-8 pass.
+    """
+    var doc = parse_bytes_to_document(bytes, max_depth=max_depth)
+    var root_idx = doc.root()
+    var arc = ArcPointer[Document](doc^)
+    return make_view_value(arc, root_idx)
 
 
 def parse_cpu_native_tape[

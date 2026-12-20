@@ -89,13 +89,32 @@ from ..document import (
     TAPE_TAG_KEY,
     TAPE_TAG_KEY_INLINE,
 )
-from .stage1_scalar import StructuralIndex
+from .stage1_scalar import StructuralIndex, POS_HAS_ESCAPE, POS_OFFSET_MASK
+from .stage1 import parse_structural_simd_fused
+from .stage1_scalar import parse_structural_scalar
 from .number_parse import (
     NUM_ERR_LEADING_ZERO,
     NUM_FLOAT,
     NUM_INVALID,
     NUM_UINT,
     scan_number,
+)
+
+# Endian-safe 4-byte literal constants for single-compare matching.
+comptime _LIT_NULL: UInt32 = bitcast[DType.uint32, 1](
+    SIMD[DType.uint8, 4](
+        UInt8(ord("n")), UInt8(ord("u")), UInt8(ord("l")), UInt8(ord("l"))
+    )
+)
+comptime _LIT_TRUE: UInt32 = bitcast[DType.uint32, 1](
+    SIMD[DType.uint8, 4](
+        UInt8(ord("t")), UInt8(ord("r")), UInt8(ord("u")), UInt8(ord("e"))
+    )
+)
+comptime _LIT_FALS: UInt32 = bitcast[DType.uint32, 1](
+    SIMD[DType.uint8, 4](
+        UInt8(ord("f")), UInt8(ord("a")), UInt8(ord("l")), UInt8(ord("s"))
+    )
 )
 
 
@@ -297,14 +316,10 @@ def parse_two_pass_tape[
     """End-to-end stage 1 + stage 2 parse that emits a `Document`.
 
     Parameters:
-        force_scalar: When False (default), use the SIMD stage 1
-            implementation (`stage1.parse_structural_simd`); on the
-            benchmark corpora SIMD is ~1.2x faster than the scalar
-            walker. When True, use the scalar oracle -- useful for
-            differential testing and for inputs small enough that the
-            SIMD chunk loop never runs (n < 32). Both produce identical
-            output (enforced by `tests/test_stage1_equivalence.mojo`);
-            this is purely a performance switch.
+        force_scalar: When False (default), use the fused SIMD stage 1
+            implementation (`stage1.parse_structural_simd_fused`). When
+            True, use the scalar oracle -- useful for differential
+            testing. Both produce identical output.
 
     Args:
         input: JSON input. The returned `Document` owns this string,
@@ -314,15 +329,29 @@ def parse_two_pass_tape[
     Returns:
         Owned `Document` with the root at `Document.root()`.
     """
-    from .stage1_scalar import parse_structural_scalar
-    from .stage1 import parse_structural_simd
-
     comptime if force_scalar:
         var index = parse_structural_scalar(input)
         return parse_into_document(input^, index, max_depth=max_depth)
     else:
-        var index = parse_structural_simd(input)
-        return parse_into_document(input^, index, max_depth=max_depth)
+        var index = parse_structural_simd_fused(input.as_bytes())
+        return _parse_into_document_fused(input^, index, max_depth=max_depth)
+
+
+def parse_bytes_to_document(
+    bytes: Span[UInt8, _], max_depth: Int = 0
+) raises -> Document:
+    """Parse raw JSON bytes into a `Document` in a single SIMD stage-1 pass.
+
+    Runs fused SIMD stage 1 (structural indexing + Keiser-Lemire UTF-8
+    validation + control-char/escape flagging) directly on `bytes`.
+    Invalid UTF-8 raises before constructing `String(unsafe_from_utf8=...)`,
+    eliminating the separate full-input `is_valid_utf8` pass.
+    """
+    var index = parse_structural_simd_fused(bytes)
+    if index.has_invalid_utf8:
+        raise Error("invalid UTF-8 in input")
+    var owned = String(unsafe_from_utf8=bytes)
+    return _parse_into_document_fused(owned^, index, max_depth=max_depth)
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +405,9 @@ def parse_into_document(
     Returns:
         Owned `Document` whose root entry is the last tape slot.
     """
+    if index.fused:
+        return _parse_into_document_fused(input^, index, max_depth=max_depth)
+
     var n = input.byte_length()
     ref positions = index.positions
 
@@ -1039,3 +1071,719 @@ def _emit_number(
     var int_idx = len(doc.int_pool)
     doc.int_pool.append(token.int_value)
     return pack_tape_entry(TAPE_TAG_INT_POOL, UInt64(int_idx))
+
+
+# ---------------------------------------------------------------------------
+# Fused Stage 2 fast path (zero `_skip_ws`, zero-rescan clean strings/keys,
+# hoisted raw pointers, 4-byte literal loads, raw-pointer tape/scratch writes)
+# ---------------------------------------------------------------------------
+
+
+@no_inline
+def _emit_string_slow(
+    input_bytes: Span[UInt8, _],
+    mut string_pool: List[String],
+    start_idx: Int,
+    end_idx: Int,
+    clean_doc: Bool,
+) raises -> UInt64:
+    """Cold path for strings that contain escapes or belong to a document
+    flagged by stage 1 as containing control chars or invalid UTF-8."""
+    if clean_doc:
+        var err_pos = start_idx
+        var code = validate_escapes(
+            input_bytes, start_idx, end_idx, False, err_pos
+        )
+        if code == ESC_TRAILING_BACKSLASH:
+            raise parse_error(
+                "trailing backslash in string", input_bytes, err_pos
+            )
+        if code == ESC_BAD_CHAR:
+            raise parse_error(
+                "invalid escape " + _escape_label(input_bytes[err_pos + 1]),
+                input_bytes,
+                err_pos,
+            )
+        if code != ESC_OK:
+            raise parse_error("invalid \\u escape", input_bytes, err_pos)
+        var unescaped = unescape_json_string_span(
+            input_bytes, start_idx, end_idx
+        )
+        var s = String(unsafe_from_utf8=unescaped)
+        var pool_idx = len(string_pool)
+        string_pool.append(s^)
+        return pack_tape_entry(TAPE_TAG_STRING_OWNED, UInt64(pool_idx))
+
+    var flags = scan_string_body(input_bytes, start_idx, end_idx)
+    if flags & STR_CONTROL != 0:
+        var at = find_control_char(input_bytes, start_idx, end_idx)
+        raise parse_error(
+            "control character " + _byte_label(input_bytes[at]) + " in string",
+            input_bytes,
+            at,
+        )
+    if flags & STR_NON_ASCII != 0:
+        if not is_valid_utf8(input_bytes[start_idx:end_idx]):
+            var at = first_invalid_utf8(input_bytes, start_idx, end_idx)
+            raise parse_error("invalid UTF-8 in string", input_bytes, at)
+    if flags & STR_ESCAPE == 0:
+        return pack_tape_entry(
+            TAPE_TAG_STRING,
+            pack_pair(UInt64(start_idx), UInt64(end_idx - start_idx)),
+        )
+    var err_pos = start_idx
+    var code = validate_escapes(input_bytes, start_idx, end_idx, False, err_pos)
+    if code == ESC_TRAILING_BACKSLASH:
+        raise parse_error("trailing backslash in string", input_bytes, err_pos)
+    if code == ESC_BAD_CHAR:
+        raise parse_error(
+            "invalid escape " + _escape_label(input_bytes[err_pos + 1]),
+            input_bytes,
+            err_pos,
+        )
+    if code != ESC_OK:
+        raise parse_error("invalid \\u escape", input_bytes, err_pos)
+    var unescaped = unescape_json_string_span(input_bytes, start_idx, end_idx)
+    var s = String(unsafe_from_utf8=unescaped)
+    var pool_idx = len(string_pool)
+    string_pool.append(s^)
+    return pack_tape_entry(TAPE_TAG_STRING_OWNED, UInt64(pool_idx))
+
+
+@no_inline
+def _emit_key_slow(
+    input_bytes: Span[UInt8, _],
+    mut key_pool: List[String],
+    key_start: Int,
+    key_close: Int,
+    clean_doc: Bool,
+) raises -> UInt64:
+    """Cold path for object keys that contain escapes or belong to a
+    flagged document."""
+    if clean_doc:
+        var err_pos = key_start
+        var code = validate_escapes(
+            input_bytes, key_start, key_close, False, err_pos
+        )
+        if code == ESC_TRAILING_BACKSLASH:
+            raise parse_error(
+                "trailing backslash in string", input_bytes, err_pos
+            )
+        if code == ESC_BAD_CHAR:
+            raise parse_error(
+                "invalid escape " + _escape_label(input_bytes[err_pos + 1]),
+                input_bytes,
+                err_pos,
+            )
+        if code != ESC_OK:
+            raise parse_error("invalid \\u escape", input_bytes, err_pos)
+        var unesc = unescape_json_string_span(input_bytes, key_start, key_close)
+        var key = String(unsafe_from_utf8=unesc)
+        var key_pool_idx = len(key_pool)
+        key_pool.append(key^)
+        return pack_tape_entry(TAPE_TAG_KEY, UInt64(key_pool_idx))
+
+    var flags = scan_string_body(input_bytes, key_start, key_close)
+    if flags & STR_CONTROL != 0:
+        var at = find_control_char(input_bytes, key_start, key_close)
+        raise parse_error(
+            "control character " + _byte_label(input_bytes[at]) + " in string",
+            input_bytes,
+            at,
+        )
+    if flags & STR_NON_ASCII != 0:
+        if not is_valid_utf8(input_bytes[key_start:key_close]):
+            var at = first_invalid_utf8(input_bytes, key_start, key_close)
+            raise parse_error("invalid UTF-8 in string", input_bytes, at)
+    if flags & STR_ESCAPE != 0:
+        var err_pos = key_start
+        var code = validate_escapes(
+            input_bytes, key_start, key_close, False, err_pos
+        )
+        if code == ESC_TRAILING_BACKSLASH:
+            raise parse_error(
+                "trailing backslash in string", input_bytes, err_pos
+            )
+        if code == ESC_BAD_CHAR:
+            raise parse_error(
+                "invalid escape " + _escape_label(input_bytes[err_pos + 1]),
+                input_bytes,
+                err_pos,
+            )
+        if code != ESC_OK:
+            raise parse_error("invalid \\u escape", input_bytes, err_pos)
+        var unesc = unescape_json_string_span(input_bytes, key_start, key_close)
+        var key = String(unsafe_from_utf8=unesc)
+        var key_pool_idx = len(key_pool)
+        key_pool.append(key^)
+        return pack_tape_entry(TAPE_TAG_KEY, UInt64(key_pool_idx))
+    return pack_tape_entry(
+        TAPE_TAG_KEY_INLINE,
+        pack_pair(UInt64(key_start), UInt64(key_close - key_start)),
+    )
+
+
+@always_inline
+def _parse_key_and_colon_fused[
+    bo: Origin, po: Origin
+](
+    input_bytes: Span[UInt8, bo],
+    mut key_pool: List[String],
+    pos_ptr: Pointer[UInt32, po],
+    npos: Int,
+    mut pos_idx: Int,
+    n: Int,
+    clean_doc: Bool,
+) raises -> UInt64:
+    """Parse one object key and its following `:` from the fused token
+    index. Advances `pos_idx` past open quote, close quote, and colon."""
+    var ptr = input_bytes.unsafe_ptr()
+    var raw_k = pos_ptr[unsafe_offset=pos_idx]
+    var k_open = Int(raw_k & POS_OFFSET_MASK)
+    if ptr[unsafe_offset=k_open] != UInt8(ord('"')):
+        raise parse_error("expected string key", input_bytes, k_open)
+    pos_idx += 1
+    if pos_idx >= npos:
+        raise parse_error("unterminated string", input_bytes, k_open)
+    var k_close = Int(pos_ptr[unsafe_offset=pos_idx])
+    pos_idx += 1
+
+    var k_start = k_open + 1
+    var k_len = k_close - k_start
+    var key_header: UInt64
+    if clean_doc and (raw_k & POS_HAS_ESCAPE) == 0:
+        key_header = pack_tape_entry(
+            TAPE_TAG_KEY_INLINE,
+            pack_pair(UInt64(k_start), UInt64(k_len)),
+        )
+    else:
+        key_header = _emit_key_slow(
+            input_bytes, key_pool, k_start, k_close, clean_doc
+        )
+
+    if pos_idx >= npos:
+        raise parse_error("expected ':' after object key", input_bytes, n)
+    var colon_pos = Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+    if ptr[unsafe_offset=colon_pos] != UInt8(ord(":")):
+        raise parse_error(
+            "expected ':' after object key", input_bytes, colon_pos
+        )
+    pos_idx += 1
+    if pos_idx >= npos:
+        raise parse_error("missing value after ':'", input_bytes, colon_pos)
+    return key_header
+
+
+@always_inline
+def _emit_number_ptr[
+    bo: Origin
+](
+    input_bytes: Span[UInt8, bo],
+    mut float_pool: List[Float64],
+    mut int_pool: List[Int64],
+    mut value_end: Int,
+    start: Int,
+    n: Int,
+) raises -> UInt64:
+    """Fast number emitter using a hoisted input byte span."""
+    var ptr = input_bytes.unsafe_ptr()
+    var negative = ptr[unsafe_offset=start] == UInt8(ord("-"))
+    var dstart = start + Int(negative)
+    if dstart < n:
+        var lead = ptr[unsafe_offset=dstart]
+        if lead == UInt8(ord("0")) and not negative:
+            var i = dstart + 1
+            var after = ptr[unsafe_offset=i] if i < n else UInt8(0)
+            if not (
+                (after >= UInt8(ord("0")) and after <= UInt8(ord("9")))
+                or after == UInt8(ord("."))
+                or after == UInt8(ord("e"))
+                or after == UInt8(ord("E"))
+            ):
+                value_end = i
+                return pack_tape_entry(TAPE_TAG_INT, 0)
+        elif lead > UInt8(ord("0")) and lead <= UInt8(ord("9")):
+            var acc = UInt64(lead) - UInt64(ord("0"))
+            var i = dstart + 1
+            var stop = min(n, dstart + 17)
+            while i < stop:
+                var c = ptr[unsafe_offset=i]
+                if c < UInt8(ord("0")) or c > UInt8(ord("9")):
+                    break
+                acc = acc * 10 + UInt64(c) - UInt64(ord("0"))
+                i += 1
+            var after = ptr[unsafe_offset=i] if i < n else UInt8(0)
+            if not (
+                (after >= UInt8(ord("0")) and after <= UInt8(ord("9")))
+                or after == UInt8(ord("."))
+                or after == UInt8(ord("e"))
+                or after == UInt8(ord("E"))
+            ):
+                value_end = i
+                var signed = -Int64(acc) if negative else Int64(acc)
+                return pack_tape_entry(
+                    TAPE_TAG_INT, UInt64(signed) & _INLINE_PAYLOAD_MASK
+                )
+
+    var token = scan_number(input_bytes, start, n)
+
+    if token.kind == NUM_INVALID:
+        if token.err == NUM_ERR_LEADING_ZERO:
+            raise parse_error("leading zeros in number", input_bytes, token.end)
+        raise parse_error("invalid number", input_bytes, token.end)
+
+    value_end = token.end
+
+    if token.kind == NUM_FLOAT:
+        var pool_idx = len(float_pool)
+        float_pool.append(token.float_value)
+        return pack_tape_entry(TAPE_TAG_FLOAT, UInt64(pool_idx))
+
+    if token.kind == NUM_UINT:
+        var pool_idx = len(int_pool)
+        int_pool.append(bitcast[DType.int64](token.uint_value))
+        return pack_tape_entry(TAPE_TAG_UINT, UInt64(pool_idx))
+
+    if (
+        token.int_value >= -_INLINE_INT_LIMIT
+        and token.int_value < _INLINE_INT_LIMIT
+    ):
+        var payload = UInt64(token.int_value) & _INLINE_PAYLOAD_MASK
+        return pack_tape_entry(TAPE_TAG_INT, payload)
+    var int_idx = len(int_pool)
+    int_pool.append(token.int_value)
+    return pack_tape_entry(TAPE_TAG_INT_POOL, UInt64(int_idx))
+
+
+def _parse_into_document_fused(
+    var input: String, index: StructuralIndex, max_depth: Int = 0
+) raises -> Document:
+    """Fast stage 2 walker for `parse_structural_simd_fused` indices.
+
+    Eliminates all `_skip_ws` calls (stage 1 emitted pseudo-structural
+    primitive starts), skips `scan_string_body` / `is_valid_utf8` on every
+    clean string and key (stage 1 validated UTF-8, control chars, and
+    stamped `POS_HAS_ESCAPE`), hoists all raw pointers once, uses 4-byte
+    loads for `null`/`true`/`fals`+`e`, and writes `headers_scratch` and
+    `doc.tape` directly via raw pointers.
+    """
+    var doc = Document(input^)
+    var input_bytes = doc.input.as_bytes()
+    var n = len(input_bytes)
+    var ptr = input_bytes.unsafe_ptr()
+    var pos_ptr = index.positions.unsafe_ptr()
+    var npos = len(index.positions)
+
+    if npos == 0:
+        raise parse_error("empty input", input_bytes, 0)
+
+    var clean_doc = (
+        (not index.has_control_in_string)
+        and (not index.has_invalid_utf8)
+        and index.has_escape_flags
+    )
+
+    var tape_cap = (npos * 2) // 3 + 16
+    doc.tape = List[UInt64](unsafe_uninit_length=tape_cap)
+    var tape_ptr = doc.tape.unsafe_ptr()
+    var tape_len = 0
+
+    var scratch_cap = 1024
+    var headers_scratch = List[UInt64](unsafe_uninit_length=scratch_cap)
+    var scratch_ptr = headers_scratch.unsafe_ptr()
+    var scratch_len = 0
+
+    var stack = List[_Frame]()
+    stack.reserve(32)
+
+    var pos_idx = 0
+    var root_header: UInt64 = 0
+    var have_root = False
+
+    while not have_root:
+        if pos_idx >= npos:
+            raise parse_error("empty input", doc.input.as_bytes(), 0)
+
+        var raw_pos = pos_ptr[unsafe_offset=pos_idx]
+        var i = Int(raw_pos & POS_OFFSET_MASK)
+        var c = ptr[unsafe_offset=i]
+        var value_header: UInt64
+
+        if c == UInt8(ord('"')):
+            pos_idx += 1
+            if pos_idx >= npos:
+                raise parse_error(
+                    "unterminated string", doc.input.as_bytes(), i
+                )
+            var close_quote = Int(pos_ptr[unsafe_offset=pos_idx])
+            pos_idx += 1
+            var start_idx = i + 1
+            var str_len = close_quote - start_idx
+            if clean_doc and (raw_pos & POS_HAS_ESCAPE) == 0:
+                value_header = pack_tape_entry(
+                    TAPE_TAG_STRING,
+                    pack_pair(UInt64(start_idx), UInt64(str_len)),
+                )
+            else:
+                value_header = _emit_string_slow(
+                    input_bytes,
+                    doc.string_pool,
+                    start_idx,
+                    close_quote,
+                    clean_doc,
+                )
+
+        elif c == UInt8(ord("{")):
+            pos_idx += 1
+            if max_depth > 0 and len(stack) + 1 > max_depth:
+                raise parse_error(
+                    "JSON exceeds maximum depth of " + String(max_depth),
+                    doc.input.as_bytes(),
+                    i,
+                )
+            if pos_idx >= npos:
+                raise parse_error(
+                    "unterminated object", doc.input.as_bytes(), n
+                )
+            var next_off = Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+            var nb = ptr[unsafe_offset=next_off]
+            if nb == UInt8(ord("}")):
+                pos_idx += 1
+                value_header = pack_tape_entry(
+                    TAPE_TAG_OBJECT,
+                    pack_pair(UInt64(0), UInt64(tape_len)),
+                )
+            else:
+                if nb == UInt8(ord(",")):
+                    raise parse_error(
+                        "leading comma in object",
+                        doc.input.as_bytes(),
+                        next_off,
+                    )
+                var headers_lo = scratch_len
+                stack.append(_Frame(_FRAME_OBJECT, headers_lo))
+                var key_header = _parse_key_and_colon_fused(
+                    input_bytes,
+                    doc.key_pool,
+                    pos_ptr,
+                    npos,
+                    pos_idx,
+                    n,
+                    clean_doc,
+                )
+                if scratch_len == scratch_cap:
+                    scratch_cap *= 2
+                    headers_scratch.resize(unsafe_uninit_length=scratch_cap)
+                    scratch_ptr = headers_scratch.unsafe_ptr()
+                scratch_ptr[unsafe_offset=scratch_len] = key_header
+                scratch_len += 1
+                continue
+
+        elif c == UInt8(ord("[")):
+            pos_idx += 1
+            if max_depth > 0 and len(stack) + 1 > max_depth:
+                raise parse_error(
+                    "JSON exceeds maximum depth of " + String(max_depth),
+                    doc.input.as_bytes(),
+                    i,
+                )
+            if pos_idx >= npos:
+                raise parse_error("unterminated array", doc.input.as_bytes(), n)
+            var next_off = Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+            var nb = ptr[unsafe_offset=next_off]
+            if nb == UInt8(ord("]")):
+                pos_idx += 1
+                value_header = pack_tape_entry(
+                    TAPE_TAG_ARRAY,
+                    pack_pair(UInt64(0), UInt64(tape_len)),
+                )
+            else:
+                if nb == UInt8(ord(",")):
+                    raise parse_error(
+                        "leading comma in array",
+                        doc.input.as_bytes(),
+                        next_off,
+                    )
+                stack.append(_Frame(_FRAME_ARRAY, scratch_len))
+                continue
+
+        elif c == UInt8(ord("-")) or (
+            c >= UInt8(ord("0")) and c <= UInt8(ord("9"))
+        ):
+            pos_idx += 1
+            var v_end = i
+            value_header = _emit_number_ptr(
+                input_bytes, doc.float_pool, doc.int_pool, v_end, i, n
+            )
+            if v_end < n:
+                if pos_idx >= npos or v_end < Int(
+                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
+                ):
+                    if not _is_ws(ptr[unsafe_offset=v_end]):
+                        if len(stack) == 0:
+                            raise parse_error(
+                                "trailing content after top-level value",
+                                doc.input.as_bytes(),
+                                v_end,
+                            )
+                        if stack[len(stack) - 1].kind == _FRAME_ARRAY:
+                            raise parse_error(
+                                "expected ',' or ']' in array",
+                                doc.input.as_bytes(),
+                                v_end,
+                            )
+                        raise parse_error(
+                            "expected ',' or '}' in object",
+                            doc.input.as_bytes(),
+                            v_end,
+                        )
+
+        elif c == UInt8(ord("n")):
+            if (
+                i + 4 > n
+                or bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](i))
+                != _LIT_NULL
+            ):
+                raise parse_error(
+                    "expected 'null' literal", doc.input.as_bytes(), i
+                )
+            pos_idx += 1
+            var v_end = i + 4
+            if v_end < n:
+                if pos_idx >= npos or v_end < Int(
+                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
+                ):
+                    if not _is_ws(ptr[unsafe_offset=v_end]):
+                        if len(stack) == 0:
+                            raise parse_error(
+                                "trailing content after top-level value",
+                                doc.input.as_bytes(),
+                                v_end,
+                            )
+                        if stack[len(stack) - 1].kind == _FRAME_ARRAY:
+                            raise parse_error(
+                                "expected ',' or ']' in array",
+                                doc.input.as_bytes(),
+                                v_end,
+                            )
+                        raise parse_error(
+                            "expected ',' or '}' in object",
+                            doc.input.as_bytes(),
+                            v_end,
+                        )
+            value_header = pack_tape_entry(TAPE_TAG_NULL, 0)
+
+        elif c == UInt8(ord("t")):
+            if (
+                i + 4 > n
+                or bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](i))
+                != _LIT_TRUE
+            ):
+                raise parse_error(
+                    "expected 'true' literal", doc.input.as_bytes(), i
+                )
+            pos_idx += 1
+            var v_end = i + 4
+            if v_end < n:
+                if pos_idx >= npos or v_end < Int(
+                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
+                ):
+                    if not _is_ws(ptr[unsafe_offset=v_end]):
+                        if len(stack) == 0:
+                            raise parse_error(
+                                "trailing content after top-level value",
+                                doc.input.as_bytes(),
+                                v_end,
+                            )
+                        if stack[len(stack) - 1].kind == _FRAME_ARRAY:
+                            raise parse_error(
+                                "expected ',' or ']' in array",
+                                doc.input.as_bytes(),
+                                v_end,
+                            )
+                        raise parse_error(
+                            "expected ',' or '}' in object",
+                            doc.input.as_bytes(),
+                            v_end,
+                        )
+            value_header = pack_tape_entry(TAPE_TAG_BOOL, 1)
+
+        elif c == UInt8(ord("f")):
+            if (
+                i + 5 > n
+                or bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](i))
+                != _LIT_FALS
+                or ptr[unsafe_offset=i + 4] != UInt8(ord("e"))
+            ):
+                raise parse_error(
+                    "expected 'false' literal", doc.input.as_bytes(), i
+                )
+            pos_idx += 1
+            var v_end = i + 5
+            if v_end < n:
+                if pos_idx >= npos or v_end < Int(
+                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
+                ):
+                    if not _is_ws(ptr[unsafe_offset=v_end]):
+                        if len(stack) == 0:
+                            raise parse_error(
+                                "trailing content after top-level value",
+                                doc.input.as_bytes(),
+                                v_end,
+                            )
+                        if stack[len(stack) - 1].kind == _FRAME_ARRAY:
+                            raise parse_error(
+                                "expected ',' or ']' in array",
+                                doc.input.as_bytes(),
+                                v_end,
+                            )
+                        raise parse_error(
+                            "expected ',' or '}' in object",
+                            doc.input.as_bytes(),
+                            v_end,
+                        )
+            value_header = pack_tape_entry(TAPE_TAG_BOOL, 0)
+
+        else:
+            raise parse_error(
+                "unexpected character " + _byte_label(c),
+                doc.input.as_bytes(),
+                i,
+            )
+
+        # --- ATTACH phase ---------------------------------------------
+        while True:
+            if len(stack) == 0:
+                root_header = value_header
+                have_root = True
+                break
+
+            if scratch_len == scratch_cap:
+                scratch_cap *= 2
+                headers_scratch.resize(unsafe_uninit_length=scratch_cap)
+                scratch_ptr = headers_scratch.unsafe_ptr()
+            scratch_ptr[unsafe_offset=scratch_len] = value_header
+            scratch_len += 1
+
+            var top_idx = len(stack) - 1
+            var is_array = stack[top_idx].kind == _FRAME_ARRAY
+            var headers_lo = stack[top_idx].headers_lo
+
+            if pos_idx >= npos:
+                if is_array:
+                    raise parse_error(
+                        "unterminated array", doc.input.as_bytes(), n
+                    )
+                raise parse_error(
+                    "unterminated object", doc.input.as_bytes(), n
+                )
+
+            var j = Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+            var b = ptr[unsafe_offset=j]
+            var matching_close = UInt8(ord("]")) if is_array else UInt8(
+                ord("}")
+            )
+
+            if b == UInt8(ord(",")):
+                pos_idx += 1
+                if pos_idx >= npos:
+                    if is_array:
+                        raise parse_error(
+                            "trailing comma in array", doc.input.as_bytes(), j
+                        )
+                    raise parse_error(
+                        "trailing comma in object", doc.input.as_bytes(), j
+                    )
+
+                var next_i = Int(
+                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
+                )
+                var nb = ptr[unsafe_offset=next_i]
+                if nb == matching_close:
+                    if is_array:
+                        raise parse_error(
+                            "trailing comma in array", doc.input.as_bytes(), j
+                        )
+                    raise parse_error(
+                        "trailing comma in object", doc.input.as_bytes(), j
+                    )
+
+                if is_array:
+                    if nb == UInt8(ord(",")):
+                        raise parse_error(
+                            "empty element between commas in array",
+                            doc.input.as_bytes(),
+                            next_i,
+                        )
+                    break
+
+                var key_header = _parse_key_and_colon_fused(
+                    input_bytes,
+                    doc.key_pool,
+                    pos_ptr,
+                    npos,
+                    pos_idx,
+                    n,
+                    clean_doc,
+                )
+                if scratch_len == scratch_cap:
+                    scratch_cap *= 2
+                    headers_scratch.resize(unsafe_uninit_length=scratch_cap)
+                    scratch_ptr = headers_scratch.unsafe_ptr()
+                scratch_ptr[unsafe_offset=scratch_len] = key_header
+                scratch_len += 1
+                break
+
+            if b == matching_close:
+                pos_idx += 1
+                var count = scratch_len - headers_lo
+                var child_start = tape_len
+                if count > 0:
+                    if tape_len + count + 1 > tape_cap:
+                        var new_cap = max(tape_cap * 2, tape_len + count + 8)
+                        doc.tape.resize(unsafe_uninit_length=new_cap)
+                        tape_ptr = doc.tape.unsafe_ptr()
+                        tape_cap = new_cap
+                    unsafe_memcpy(
+                        dest=tape_ptr.unsafe_offset(child_start),
+                        src=scratch_ptr.unsafe_offset(headers_lo),
+                        count=count,
+                    )
+                    tape_len += count
+                scratch_len = headers_lo
+
+                if is_array:
+                    value_header = pack_tape_entry(
+                        TAPE_TAG_ARRAY,
+                        pack_pair(UInt64(count), UInt64(child_start)),
+                    )
+                else:
+                    value_header = pack_tape_entry(
+                        TAPE_TAG_OBJECT,
+                        pack_pair(UInt64(count // 2), UInt64(child_start)),
+                    )
+                _ = stack.pop()
+                continue
+
+            if is_array:
+                raise parse_error(
+                    "expected ',' or ']' in array", doc.input.as_bytes(), j
+                )
+            raise parse_error(
+                "expected ',' or '}' in object", doc.input.as_bytes(), j
+            )
+
+    if pos_idx < npos:
+        raise parse_error(
+            "trailing content after top-level value",
+            doc.input.as_bytes(),
+            Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK),
+        )
+
+    if tape_len >= tape_cap:
+        doc.tape.resize(unsafe_uninit_length=tape_len + 1)
+        tape_ptr = doc.tape.unsafe_ptr()
+    tape_ptr[unsafe_offset=tape_len] = root_header
+    tape_len += 1
+    doc.tape.shrink(tape_len)
+    return doc^
