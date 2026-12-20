@@ -28,7 +28,19 @@ from std.pathlib import Path
 from std.sys import argv
 from std.time import perf_counter_ns
 
-from json.cpu import parse_cpu_native_tape
+from json.cpu import parse_cpu_native_tape, parse_two_pass_tape
+from json.document import (
+    ValueRef,
+    TAPE_TAG_OBJECT,
+    TAPE_TAG_ARRAY,
+    TAPE_TAG_STRING,
+    TAPE_TAG_STRING_OWNED,
+    TAPE_TAG_INT,
+    TAPE_TAG_INT_POOL,
+    TAPE_TAG_UINT,
+    TAPE_TAG_FLOAT,
+    TAPE_TAG_BOOL,
+)
 from json.value import Value
 
 
@@ -132,6 +144,33 @@ def _walk_lazy(v: Value) -> Int:
     if v.is_float():
         return Int(v.float_value())
     if v.is_bool():
+        return 1 if v.bool_value() else 0
+    return 0
+
+
+def _walk_ref(v: ValueRef[_]) -> Int:
+    """Zero-refcount, zero-allocation walk via `ValueRef` + `string_span()`."""
+    var t = v.tag()
+    if t == TAPE_TAG_OBJECT:
+        var sum = 0
+        for pair in v.items():
+            sum += len(pair[0].as_bytes())
+            sum += _walk_ref(pair[1])
+        return sum
+    if t == TAPE_TAG_ARRAY:
+        var sum = 0
+        for child in v:
+            sum += _walk_ref(child)
+        return sum
+    if t == TAPE_TAG_STRING or t == TAPE_TAG_STRING_OWNED:
+        return len(v.string_span().as_bytes())
+    if t == TAPE_TAG_INT or t == TAPE_TAG_INT_POOL:
+        return Int(v.int_value())
+    if t == TAPE_TAG_UINT:
+        return Int(v.uint_value())
+    if t == TAPE_TAG_FLOAT:
+        return Int(v.float_value())
+    if t == TAPE_TAG_BOOL:
         return 1 if v.bool_value() else 0
     return 0
 
@@ -290,6 +329,37 @@ def _bench_parse_traverse_lazy[
     _print_row(label, stats[0], stats[1], stats[2], file_size)
 
 
+def _bench_parse_traverse_ref[
+    force_scalar: Bool
+](
+    json_str: String,
+    file_size: Int,
+    label: String,
+    num_warmup: Int,
+    num_iters: Int,
+) raises:
+    """Time `parse_two_pass_tape` + zero-refcount `ValueRef` DOM walk."""
+    var warm_pool = _make_pool(json_str, num_warmup)
+    for _ in range(num_warmup):
+        var doc = parse_two_pass_tape[force_scalar=force_scalar](
+            warm_pool.pop()
+        )
+        _ = _walk_ref(doc.root_ref())
+
+    var pool = _make_pool(json_str, num_iters)
+    var times = List[Int](capacity=num_iters)
+    for _ in range(num_iters):
+        var s = pool.pop()
+        var t0 = perf_counter_ns()
+        var doc = parse_two_pass_tape[force_scalar=force_scalar](s^)
+        _ = _walk_ref(doc.root_ref())
+        var t1 = perf_counter_ns()
+        times.append(t1 - t0)
+
+    var stats = _percentiles(times)
+    _print_row(label, stats[0], stats[1], stats[2], file_size)
+
+
 def main() raises:
     var args = argv()
     var path: String
@@ -334,6 +404,9 @@ def main() raises:
     )
     _bench_parse_traverse_lazy[False](
         json_str, file_size, "parse_trav_lzy(simd  )", num_warmup, num_iters
+    )
+    _bench_parse_traverse_ref[False](
+        json_str, file_size, "parse_trav_ref(simd  )", num_warmup, num_iters
     )
     _bench_parse_traverse[True](
         json_str, file_size, "parse_traverse(scalar)", num_warmup, num_iters

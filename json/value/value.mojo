@@ -55,6 +55,9 @@ from .owned import (
 from ..writer import JsonWriter
 from ..document import (
     Document,
+    ValueRef,
+    ValueRefArrayIter,
+    ValueRefItemsIter,
     TAPE_TAG_NULL,
     TAPE_TAG_BOOL,
     TAPE_TAG_INT,
@@ -444,6 +447,52 @@ struct Value(Boolable, Copyable, Equatable, Hashable, SizedRaising, Writable):
         if self._is_view():
             return self._doc.value()[].get_string(self._tape_idx)
         return self._owned.str_val
+
+    @always_inline
+    def string_span(self) -> StringSpan[origin_of(self)]:
+        """Zero-copy borrowed view of this string's UTF-8 bytes.
+
+        Points directly into the backing `Document` input/string_pool (for
+        parsed views) or owned string storage -- zero heap allocation.
+        """
+        if self._is_view():
+            var span = self._doc.value()[].get_string_span(self._tape_idx)
+            var raw = span.as_bytes()
+            return StringSpan[origin_of(self)](
+                unsafe_from_utf8=Span[UInt8, origin_of(self)](
+                    unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[
+                        origin_of(self)
+                    ](),
+                    length=len(raw),
+                )
+            )
+        var raw = self._owned.str_val.as_bytes()
+        return StringSpan[origin_of(self)](
+            unsafe_from_utf8=Span[UInt8, origin_of(self)](
+                unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[
+                    origin_of(self)
+                ](),
+                length=len(raw),
+            )
+        )
+
+    @always_inline
+    def as_ref(self) raises -> ValueRef[origin_of(self)]:
+        """Zero-refcount borrowed `ValueRef` view over this parsed value.
+
+        Raises `Error` if this `Value` was constructed or mutated into an
+        owned tree without a backing tape `Document`.
+        """
+        if not self._is_view():
+            raise Error(
+                "as_ref() requires a tape-backed Value (from loads/load)"
+            )
+        var doc_ptr = (
+            self._doc.value()[]
+            .root_ref()
+            ._doc.unsafe_origin_cast[origin_of(self)]()
+        )
+        return ValueRef[origin_of(self)](doc_ptr, self._tape_idx)
 
     # Raising accessors.
     #

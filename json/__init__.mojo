@@ -76,7 +76,8 @@ Notes:
 """
 
 # Core API.
-from .parser import loads, load
+from .parser import loads, load, parse_document
+from .document import Document
 from .serialize import dumps, dump
 from .config import ParserConfig, SerializerConfig
 from .ijson import (
@@ -90,6 +91,9 @@ from .value import (
     ArrayIndexMap,
     Null,
     Value,
+    ValueRef,
+    ValueRefArrayIter,
+    ValueRefItemsIter,
     ValueArrayIter,
     ValueItemsIter,
     ValueKeysIter,

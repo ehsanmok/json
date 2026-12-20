@@ -16,6 +16,9 @@
 
 from .value import (
     Value,
+    ValueRef,
+    ValueRefArrayIter,
+    ValueRefItemsIter,
     Null,
     ValueArrayIter,
     ValueItemsIter,

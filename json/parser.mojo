@@ -7,7 +7,12 @@ from std.memory import unsafe_memcpy, ArcPointer
 from .value import Value, Null, make_view_value
 from .serialize import dumps
 from .cpu import SimdjsonTape
-from .cpu import parse_cpu_native_tape, parse_cpu_native_bytes
+from .cpu import (
+    parse_cpu_native_tape,
+    parse_cpu_native_bytes,
+    parse_two_pass_tape,
+    parse_bytes_to_document,
+)
 from .cpu.validate import is_valid_utf8
 from .document import Document
 from .types import JSONInput, JSONResult
@@ -130,6 +135,26 @@ def parse_number_scalar(s: String, start: Int) raises -> Value:
 # =============================================================================
 # Public API (Python-compatible)
 # =============================================================================
+
+
+def parse_document(var s: String, max_depth: Int = 0) raises -> Document:
+    """Parse JSON into an owned tape-backed `Document` without `ArcPointer`.
+
+    Call `doc.root_ref()` for zero-refcount, zero-allocation DOM traversal
+    via `ValueRef[origin_of(doc)]`.
+    """
+    return parse_two_pass_tape(s^, max_depth=max_depth)
+
+
+def parse_document(
+    bytes: Span[UInt8, _], max_depth: Int = 0
+) raises -> Document:
+    """Parse raw JSON bytes into an owned tape-backed `Document` in one
+    fused SIMD pass without `ArcPointer`.
+
+    Call `doc.root_ref()` for zero-refcount, zero-allocation DOM traversal.
+    """
+    return parse_bytes_to_document(bytes, max_depth=max_depth)
 
 
 def loads[target: StaticString = "cpu"](var s: String) raises -> Value:

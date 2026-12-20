@@ -315,22 +315,22 @@ struct Document(Copyable):
     def get_payload(self, tape_idx: Int) -> UInt64:
         return tape_payload(self.tape[tape_idx])
 
+    @always_inline
     def get_bool(self, tape_idx: Int) -> Bool:
         return self.get_payload(tape_idx) == 1
 
+    @always_inline
     def get_int(self, tape_idx: Int) -> Int64:
         """Read an integer entry, inline or pooled."""
-        if self.get_tag(tape_idx) == TAPE_TAG_INT_POOL:
-            return self.int_pool[Int(self.get_payload(tape_idx))]
-        if self.get_tag(tape_idx) == TAPE_TAG_UINT:
-            return self.int_pool[Int(self.get_payload(tape_idx))]
-        var payload = self.get_payload(tape_idx)
-        # Sign-extend from 60 bits.
-        var sign_bit = (payload >> 59) & 1
-        if sign_bit == 1:
-            return Int64(payload | (UInt64(0xF) << 60))
-        return Int64(payload)
+        var entry = self.tape[tape_idx]
+        var tag = tape_tag(entry)
+        var payload = tape_payload(entry)
+        if tag == TAPE_TAG_INT:
+            # Sign-extend from 60 bits via arithmetic shift.
+            return Int64(payload << 4) >> 4
+        return self.int_pool[Int(payload)]
 
+    @always_inline
     def get_uint(self, tape_idx: Int) -> UInt64:
         """Read an entry as an unsigned magnitude.
 
@@ -344,15 +344,86 @@ struct Document(Copyable):
             )
         return bitcast[DType.uint64](self.get_int(tape_idx))
 
+    @always_inline
     def get_float(self, tape_idx: Int) -> Float64:
         var pool_idx = Int(self.get_payload(tape_idx))
         return self.float_pool[pool_idx]
 
+    @always_inline
     def get_string_offset(self, tape_idx: Int) -> Int:
         return payload_hi30(self.get_payload(tape_idx))
 
+    @always_inline
     def get_string_length(self, tape_idx: Int) -> Int:
         return payload_lo30(self.get_payload(tape_idx))
+
+    @always_inline
+    def get_string_span(self, tape_idx: Int) -> StringSpan[origin_of(self)]:
+        """Zero-copy borrowed view of a STRING / STRING_OWNED entry.
+
+        Points directly into `self.input` for clean strings or
+        `self.string_pool` for unescaped strings -- zero heap allocation.
+        """
+        var entry = self.tape[tape_idx]
+        var tag = tape_tag(entry)
+        var payload = tape_payload(entry)
+        if tag == TAPE_TAG_STRING_OWNED:
+            ref s = self.string_pool[Int(payload)]
+            var raw = s.as_bytes()
+            return StringSpan[origin_of(self)](
+                unsafe_from_utf8=Span[UInt8, origin_of(self)](
+                    unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[
+                        origin_of(self)
+                    ](),
+                    length=len(raw),
+                )
+            )
+        var offset = payload_hi30(payload)
+        var length = payload_lo30(payload)
+        return StringSpan[origin_of(self)](
+            unsafe_from_utf8=Span[UInt8, origin_of(self)](
+                unsafe_ptr=(
+                    self.input.unsafe_ptr()
+                    .unsafe_offset(offset)
+                    .unsafe_origin_cast[origin_of(self)]()
+                ),
+                length=length,
+            )
+        )
+
+    @always_inline
+    def get_key_span(self, tape_idx: Int) -> StringSpan[origin_of(self)]:
+        """Zero-copy borrowed view of a KEY / KEY_INLINE entry.
+
+        Points directly into `self.input` for clean keys or `self.key_pool`
+        for unescaped keys -- zero heap allocation.
+        """
+        var entry = self.tape[tape_idx]
+        var tag = tape_tag(entry)
+        var payload = tape_payload(entry)
+        if tag == TAPE_TAG_KEY_INLINE:
+            var offset = payload_hi30(payload)
+            var length = payload_lo30(payload)
+            return StringSpan[origin_of(self)](
+                unsafe_from_utf8=Span[UInt8, origin_of(self)](
+                    unsafe_ptr=(
+                        self.input.unsafe_ptr()
+                        .unsafe_offset(offset)
+                        .unsafe_origin_cast[origin_of(self)]()
+                    ),
+                    length=length,
+                )
+            )
+        ref s = self.key_pool[Int(payload)]
+        var raw = s.as_bytes()
+        return StringSpan[origin_of(self)](
+            unsafe_from_utf8=Span[UInt8, origin_of(self)](
+                unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[
+                    origin_of(self)
+                ](),
+                length=len(raw),
+            )
+        )
 
     def get_string(self, tape_idx: Int) -> String:
         """Materialize a STRING / STRING_OWNED entry as a fresh `String`.
@@ -374,20 +445,15 @@ struct Document(Copyable):
             unsafe_from_utf8=self.input.as_bytes()[offset : offset + length]
         )
 
+    @always_inline
+    def key_equals(self, tape_idx: Int, key: StringSpan[_]) -> Bool:
+        """Whether a KEY entry spells `key`, without materializing it."""
+        return self.get_key_span(tape_idx) == key
+
+    @always_inline
     def key_equals(self, tape_idx: Int, key: String) -> Bool:
         """Whether a KEY entry spells `key`, without materializing it."""
-        if self.get_tag(tape_idx) != TAPE_TAG_KEY_INLINE:
-            return self.key_pool[Int(self.get_payload(tape_idx))] == key
-        var n = self.get_string_length(tape_idx)
-        if n != key.byte_length():
-            return False
-        var off = self.get_string_offset(tape_idx)
-        var a = self.input.as_bytes()[off : off + n]
-        var b = key.as_bytes()
-        for i in range(n):
-            if a[i] != b[i]:
-                return False
-        return True
+        return self.get_key_span(tape_idx) == StringSpan(key)
 
     def get_key(self, tape_idx: Int) -> String:
         """Return the unescaped key for a KEY / KEY_INLINE entry.
@@ -408,10 +474,12 @@ struct Document(Copyable):
         var pool_idx = Int(self.get_payload(tape_idx))
         return self.key_pool[pool_idx]
 
+    @always_inline
     def get_count(self, tape_idx: Int) -> Int:
         """Element count for ARRAY, pair count for OBJECT."""
         return payload_hi30(self.get_payload(tape_idx))
 
+    @always_inline
     def get_child_start(self, tape_idx: Int) -> Int:
         """Tape index where this container's children start."""
         return payload_lo30(self.get_payload(tape_idx))
@@ -420,11 +488,288 @@ struct Document(Copyable):
     # Convenience
     # ------------------------------------------------------------------
 
+    @always_inline
     def root(self) -> Int:
         """Tape index of the root entry. Defined as the LAST entry, since
         builders write children before their parent so the parent can record
         a backwards-pointing child_start_idx."""
         return len(self.tape) - 1
 
+    @always_inline
+    def root_ref(self) -> ValueRef[origin_of(self)]:
+        """Zero-refcount borrowed view over this document's root entry."""
+        return ValueRef[origin_of(self)](self, self.root())
+
+    @always_inline
     def size(self) -> Int:
         return len(self.tape)
+
+
+# ---------------------------------------------------------------------------
+# Zero-refcount borrowed DOM traversal (`ValueRef`)
+# ---------------------------------------------------------------------------
+
+
+struct ValueRefArrayIter[origin: ImmOrigin](Copyable, Iterator):
+    """Zero-allocation, zero-refcount iterator over a JSON array's elements."""
+
+    comptime Element = ValueRef[Self.origin]
+
+    var _doc: Pointer[Document, Self.origin]
+    var _cur: Int
+    var _end: Int
+
+    @always_inline
+    def __init__(
+        out self, doc: Pointer[Document, Self.origin], start: Int, count: Int
+    ):
+        self._doc = doc
+        self._cur = start
+        self._end = start + count
+
+    @always_inline
+    def __iter__(self) -> Self:
+        return self.copy()
+
+    @always_inline
+    def __has_next__(self) -> Bool:
+        return self._cur < self._end
+
+    @always_inline
+    def __next__(mut self) raises StopIteration -> ValueRef[Self.origin]:
+        if self._cur >= self._end:
+            raise StopIteration()
+        var idx = self._cur
+        self._cur += 1
+        return ValueRef[Self.origin](self._doc, idx)
+
+
+struct ValueRefItemsIter[origin: ImmOrigin](Copyable, Iterator):
+    """Zero-allocation, zero-refcount iterator over a JSON object's
+    `(key_span, value_ref)` pairs."""
+
+    comptime Element = Tuple[StringSpan[Self.origin], ValueRef[Self.origin]]
+
+    var _doc: Pointer[Document, Self.origin]
+    var _cur: Int
+    var _end: Int
+
+    @always_inline
+    def __init__(
+        out self, doc: Pointer[Document, Self.origin], start: Int, pairs: Int
+    ):
+        self._doc = doc
+        self._cur = start
+        self._end = start + pairs * 2
+
+    @always_inline
+    def __iter__(self) -> Self:
+        return self.copy()
+
+    @always_inline
+    def __has_next__(self) -> Bool:
+        return self._cur < self._end
+
+    @always_inline
+    def __next__(
+        mut self,
+    ) raises StopIteration -> Tuple[
+        StringSpan[Self.origin], ValueRef[Self.origin]
+    ]:
+        if self._cur >= self._end:
+            raise StopIteration()
+        var key = self._doc[].get_key_span(self._cur)
+        var val = ValueRef[Self.origin](self._doc, self._cur + 1)
+        self._cur += 2
+        return (key, val)
+
+
+struct ValueRef[origin: ImmOrigin](Copyable, ImplicitlyCopyable, Sized):
+    """Lightweight 16-byte borrowed view over one tape slot in a `Document`.
+
+    Unlike `Value`, `ValueRef` carries a raw origin-tracked pointer to its
+    backing `Document` instead of an `ArcPointer`, so traversing a parsed
+    DOM performs zero atomic reference-count operations and zero heap
+    allocations for strings or keys (via `string_span()` and `items()`).
+    """
+
+    var _doc: Pointer[Document, Self.origin]
+    var _tape_idx: Int
+
+    @always_inline
+    def __init__(out self, ref[Self.origin] doc: Document, tape_idx: Int):
+        self._doc = Pointer(to=doc)
+        self._tape_idx = tape_idx
+
+    @always_inline
+    def __init__(out self, doc: Pointer[Document, Self.origin], tape_idx: Int):
+        self._doc = doc
+        self._tape_idx = tape_idx
+
+    @always_inline
+    def tag(self) -> UInt8:
+        """Raw 4-bit tape tag (`TAPE_TAG_*`) for single-dispatch walks."""
+        return self._doc[].get_tag(self._tape_idx)
+
+    @always_inline
+    def is_null(self) -> Bool:
+        return self.tag() == TAPE_TAG_NULL
+
+    @always_inline
+    def is_bool(self) -> Bool:
+        return self.tag() == TAPE_TAG_BOOL
+
+    @always_inline
+    def is_int(self) -> Bool:
+        var t = self.tag()
+        return t == TAPE_TAG_INT or t == TAPE_TAG_INT_POOL
+
+    @always_inline
+    def is_uint(self) -> Bool:
+        return self.tag() == TAPE_TAG_UINT
+
+    @always_inline
+    def is_float(self) -> Bool:
+        return self.tag() == TAPE_TAG_FLOAT
+
+    @always_inline
+    def is_number(self) -> Bool:
+        var t = self.tag()
+        return (
+            t == TAPE_TAG_INT
+            or t == TAPE_TAG_INT_POOL
+            or t == TAPE_TAG_UINT
+            or t == TAPE_TAG_FLOAT
+        )
+
+    @always_inline
+    def is_string(self) -> Bool:
+        var t = self.tag()
+        return t == TAPE_TAG_STRING or t == TAPE_TAG_STRING_OWNED
+
+    @always_inline
+    def is_array(self) -> Bool:
+        return self.tag() == TAPE_TAG_ARRAY
+
+    @always_inline
+    def is_object(self) -> Bool:
+        return self.tag() == TAPE_TAG_OBJECT
+
+    @always_inline
+    def bool_value(self) -> Bool:
+        return self._doc[].get_bool(self._tape_idx)
+
+    @always_inline
+    def int_value(self) -> Int64:
+        return self._doc[].get_int(self._tape_idx)
+
+    @always_inline
+    def uint_value(self) -> UInt64:
+        return self._doc[].get_uint(self._tape_idx)
+
+    @always_inline
+    def float_value(self) -> Float64:
+        var t = self.tag()
+        if t == TAPE_TAG_FLOAT:
+            return self._doc[].get_float(self._tape_idx)
+        if t == TAPE_TAG_UINT:
+            return Float64(self._doc[].get_uint(self._tape_idx))
+        return Float64(self._doc[].get_int(self._tape_idx))
+
+    @always_inline
+    def string_span(self) -> StringSpan[Self.origin]:
+        """Zero-copy borrowed view of this string's UTF-8 bytes."""
+        return self._doc[].get_string_span(self._tape_idx)
+
+    def string_value(self) -> String:
+        """Materialize this string entry as an owned `String`."""
+        return self._doc[].get_string(self._tape_idx)
+
+    @always_inline
+    def array_count(self) -> Int:
+        if self.tag() != TAPE_TAG_ARRAY:
+            return 0
+        return self._doc[].get_count(self._tape_idx)
+
+    @always_inline
+    def object_count(self) -> Int:
+        if self.tag() != TAPE_TAG_OBJECT:
+            return 0
+        return self._doc[].get_count(self._tape_idx)
+
+    @always_inline
+    def __len__(self) -> Int:
+        var t = self.tag()
+        if t == TAPE_TAG_ARRAY or t == TAPE_TAG_OBJECT:
+            return self._doc[].get_count(self._tape_idx)
+        if t == TAPE_TAG_STRING or t == TAPE_TAG_STRING_OWNED:
+            return len(self.string_span().as_bytes())
+        return 0
+
+    @always_inline
+    def __getitem__(self, index: Int) raises -> Self:
+        if self.tag() != TAPE_TAG_ARRAY:
+            raise Error("ValueRef is not an array")
+        var count = self._doc[].get_count(self._tape_idx)
+        var idx = index if index >= 0 else count + index
+        if idx < 0 or idx >= count:
+            raise Error("array index out of range")
+        var start = self._doc[].get_child_start(self._tape_idx)
+        return Self(self._doc, start + idx)
+
+    @always_inline
+    def get(self, key: StringSpan[_]) -> Optional[Self]:
+        if self.tag() != TAPE_TAG_OBJECT:
+            return None
+        var pairs = self._doc[].get_count(self._tape_idx)
+        var start = self._doc[].get_child_start(self._tape_idx)
+        for i in range(pairs):
+            var k_idx = start + 2 * i
+            if self._doc[].get_key_span(k_idx) == key:
+                return Self(self._doc, k_idx + 1)
+        return None
+
+    @always_inline
+    def get(self, key: String) -> Optional[Self]:
+        return self.get(StringSpan(key))
+
+    @always_inline
+    def __getitem__(self, key: StringSpan[_]) raises -> Self:
+        if self.tag() != TAPE_TAG_OBJECT:
+            raise Error("ValueRef is not an object")
+        var found = self.get(key)
+        if not found:
+            raise Error("Key not found: " + String(key))
+        return found.unsafe_value()
+
+    @always_inline
+    def __getitem__(self, key: String) raises -> Self:
+        return self[StringSpan(key)]
+
+    @always_inline
+    def __contains__(self, key: StringSpan[_]) -> Bool:
+        return Bool(self.get(key))
+
+    @always_inline
+    def __contains__(self, key: String) -> Bool:
+        return Bool(self.get(StringSpan(key)))
+
+    @always_inline
+    def __iter__(self) -> ValueRefArrayIter[Self.origin]:
+        if self.tag() != TAPE_TAG_ARRAY:
+            return ValueRefArrayIter[Self.origin](self._doc, 0, 0)
+        return ValueRefArrayIter[Self.origin](
+            self._doc,
+            self._doc[].get_child_start(self._tape_idx),
+            self._doc[].get_count(self._tape_idx),
+        )
+
+    @always_inline
+    def items(self) -> ValueRefItemsIter[Self.origin]:
+        if self.tag() != TAPE_TAG_OBJECT:
+            return ValueRefItemsIter[Self.origin](self._doc, 0, 0)
+        return ValueRefItemsIter[Self.origin](
+            self._doc,
+            self._doc[].get_child_start(self._tape_idx),
+            self._doc[].get_count(self._tape_idx),
+        )
