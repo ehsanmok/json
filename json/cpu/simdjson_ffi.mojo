@@ -2,10 +2,9 @@
 # Provides high-performance JSON parsing via simdjson C++ library
 # Uses OwnedDLHandle for runtime library loading
 
-from std.ffi import OwnedDLHandle, _get_global, external_call
+from std.ffi import OwnedDLHandle, _get_global
 from std.os import getenv
 from std.memory import Layout, Pointer, alloc
-from std.collections.span import Span
 from std.collections import List
 from ..errors import json_parse_error, find_error_position
 from ..document import Document

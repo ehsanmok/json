@@ -34,26 +34,9 @@
 # raise structured errors during the walk; coverage in
 # `tests/test_stage2_tape.mojo`.
 
-from std.bit import count_trailing_zeros
 from std.collections import List
 from std.memory import bitcast, unsafe_memcpy
-from std.memory.unsafe import pack_bits
-from std.sys import simd_byte_width
 
-
-# Native SIMD chunk size in bytes for stage 2's helpers (`_skip_ws`,
-# `_string_has_escape`). Picking the host's vector register width
-# means a single load + eq + reduce per iteration on every backend:
-#
-#   * NEON (Apple Silicon, 128-bit): 16 bytes
-#   * AVX2 (most x86):              32 bytes
-#   * AVX-512 (Sapphire Rapids+):   64 bytes
-#
-# Mojo's SIMD docs explicitly recommend not exceeding 2x register
-# width or "the resulting code will perform poorly", so a hard-coded
-# 32 was a 2x penalty on NEON. simd_byte_width() defers to the
-# Mojo compiler's per-target answer.
-comptime _BLOCK: Int = simd_byte_width()
 comptime _INLINE_PAYLOAD_MASK: UInt64 = (UInt64(1) << 60) - 1
 
 from ..errors import parse_error
@@ -67,7 +50,9 @@ from .validate import (
     find_control_char,
     first_invalid_utf8,
     is_valid_utf8,
+    is_ws,
     scan_string_body,
+    skip_ws,
     validate_escapes,
 )
 from ..unicode import unescape_json_string_span
@@ -150,158 +135,6 @@ def _escape_label(c: UInt8) -> String:
     if c >= UInt8(0x20) and c < UInt8(0x7F):
         return "'\\" + chr(Int(c)) + "'"
     return "'\\x" + _hex2(c) + "'"
-
-
-@always_inline
-def _string_has_escape(bytes: Span[UInt8, _], start: Int, end: Int) -> Bool:
-    """SIMD-accelerated scan for backslash in [start, end).
-
-    The dominant case on real JSON corpora is "no escape", so we scan
-    `_BLOCK` bytes at a time (16 on NEON, 32 on AVX2, 64 on AVX-512)
-    using `SIMD.eq` + `reduce_or`. Each iteration is a single native
-    SIMD load + eq + reduce; using more than the host register width
-    would force the compiler to split into multiple instructions.
-    Tail (< _BLOCK bytes) is handled scalar.
-    """
-    var n = end - start
-    if n <= 0:
-        return False
-    var ptr = bytes.unsafe_ptr()
-    var i = start
-    var stop = end - _BLOCK
-    while i <= stop:
-        var chunk = ptr.unsafe_load[width=_BLOCK](i)
-        if chunk.eq(UInt8(ord("\\"))).reduce_or():
-            return True
-        i += _BLOCK
-    while i < end:
-        if ptr[unsafe_offset=i] == UInt8(ord("\\")):
-            return True
-        i += 1
-    return False
-
-
-@always_inline
-def _is_ws(b: UInt8) -> Bool:
-    return (
-        b == UInt8(ord(" "))
-        or b == UInt8(ord("\t"))
-        or b == UInt8(ord("\n"))
-        or b == UInt8(ord("\r"))
-    )
-
-
-@always_inline
-def _skip_ws(bytes: Span[UInt8, _], start: Int, end: Int) -> Int:
-    """Skip ASCII whitespace.
-
-    Branch-prediction-friendly hybrid:
-      * The first ~4 bytes are checked scalar (the dense-JSON case
-        where there is 0-1 whitespace bytes between fields - no SIMD
-        setup cost).
-      * Only if we're still in whitespace after that do we fall into
-        the SIMD `_BLOCK`-byte loop, which uses pack_bits +
-        count_trailing_zeros to find the first non-whitespace byte
-        without per-byte iteration.
-
-    `_BLOCK` is `simd_byte_width()`, so each iteration is a single
-    native SIMD instruction on every backend (16 B NEON, 32 B AVX2,
-    64 B AVX-512) instead of a 2x or 4x register-width split.
-
-    Pretty-printed corpora (citm: ~9 ws bytes/pair) hit the SIMD path;
-    compact corpora pay only a single scalar byte test.
-    """
-    var i = start
-    var ptr = bytes.unsafe_ptr()
-
-    # Scalar prelude (up to 4 bytes). Common case for compact / dense
-    # JSON: returns after the first byte test.
-    var scalar_stop = min(end, start + 4)
-    while i < scalar_stop and _is_ws(ptr[unsafe_offset=i]):
-        i += 1
-    if i < scalar_stop:
-        return i
-
-    # SIMD body for long whitespace runs.
-    var stop = end - _BLOCK
-    while i <= stop:
-        var chunk = ptr.unsafe_load[width=_BLOCK](i)
-        var is_ws_mask = (
-            chunk.eq(UInt8(ord(" ")))
-            | chunk.eq(UInt8(ord("\t")))
-            | chunk.eq(UInt8(ord("\n")))
-            | chunk.eq(UInt8(ord("\r")))
-        )
-
-        # pack_bits' output dtype must hold _BLOCK bits. Comptime
-        # branch picks the right width with no runtime cost.
-        comptime if _BLOCK == 16:
-            var ws_bits = pack_bits[dtype=DType.uint16](is_ws_mask)
-            if ws_bits != UInt16(0xFFFF):
-                var first_non_ws = Int(count_trailing_zeros(~ws_bits))
-                return i + first_non_ws
-        elif _BLOCK == 32:
-            var ws_bits = pack_bits[dtype=DType.uint32](is_ws_mask)
-            if ws_bits != UInt32(0xFFFF_FFFF):
-                var first_non_ws = Int(count_trailing_zeros(~ws_bits))
-                return i + first_non_ws
-        elif _BLOCK == 64:
-            var ws_bits = pack_bits[dtype=DType.uint64](is_ws_mask)
-            if ws_bits != UInt64(0xFFFF_FFFF_FFFF_FFFF):
-                var first_non_ws = Int(count_trailing_zeros(~ws_bits))
-                return i + first_non_ws
-        else:
-            comptime assert False, "unsupported simd_byte_width()"
-        i += _BLOCK
-
-    while i < end and _is_ws(ptr[unsafe_offset=i]):
-        i += 1
-    return i
-
-
-def _primitive_end(bytes: Span[UInt8, _], start: Int, end: Int) -> Int:
-    """First byte after a top-level primitive (number / null / true /
-    false). Skips leading whitespace then scans until whitespace, EOF,
-    or a structural byte."""
-    var i = _skip_ws(bytes, start, end)
-    while i < end:
-        var c = bytes[i]
-        if (
-            _is_ws(c)
-            or c == UInt8(ord(","))
-            or c == UInt8(ord("}"))
-            or c == UInt8(ord("]"))
-        ):
-            break
-        i += 1
-    return i
-
-
-def _validate_escapes(bytes: Span[UInt8, _], start: Int, end: Int) raises:
-    var j = start
-    while j < end:
-        if bytes[j] != UInt8(ord("\\")):
-            j += 1
-            continue
-        if j + 1 >= end:
-            raise parse_error("trailing backslash in string", bytes, j)
-        var esc = bytes[j + 1]
-        if (
-            esc != UInt8(ord('"'))
-            and esc != UInt8(ord("\\"))
-            and esc != UInt8(ord("/"))
-            and esc != UInt8(ord("b"))
-            and esc != UInt8(ord("f"))
-            and esc != UInt8(ord("n"))
-            and esc != UInt8(ord("r"))
-            and esc != UInt8(ord("t"))
-            and esc != UInt8(ord("u"))
-        ):
-            raise parse_error("invalid escape " + _escape_label(esc), bytes, j)
-        if esc == UInt8(ord("u")):
-            j += 6
-        else:
-            j += 2
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +281,7 @@ def parse_into_document(
         and doc.input.as_bytes()[2] == UInt8(0xBF)
     ):
         bom = 3
-    var doc_start = _skip_ws(doc.input.as_bytes(), bom, n)
+    var doc_start = skip_ws(doc.input.as_bytes(), bom, n)
     var cursor = doc_start
 
     var root_header: UInt64 = 0
@@ -459,7 +292,7 @@ def parse_into_document(
         # --- PARSE_VALUE phase ----------------------------------------
         # Emit a primitive, OR open a container (push frame + continue).
         var bytes = doc.input.as_bytes()
-        var i = _skip_ws(bytes, cursor, n)
+        var i = skip_ws(bytes, cursor, n)
         if i >= n:
             raise parse_error("empty input", doc.input.as_bytes(), 0)
 
@@ -484,7 +317,7 @@ def parse_into_document(
                 )
 
             var headers_lo = len(headers_scratch)
-            var after_open = _skip_ws(bytes, i + 1, n)
+            var after_open = skip_ws(bytes, i + 1, n)
             var bytes_ref = doc.input.as_bytes()
 
             if (
@@ -537,7 +370,7 @@ def parse_into_document(
                 )
 
             var headers_lo = len(headers_scratch)
-            var after_open = _skip_ws(bytes, i + 1, n)
+            var after_open = skip_ws(bytes, i + 1, n)
             var bytes_ref = doc.input.as_bytes()
 
             if (
@@ -572,9 +405,23 @@ def parse_into_document(
                 continue  # outer loop: parse the value at cursor
 
         elif c == UInt8(ord('"')):
-            var v_end = i
-            value_header = _emit_string(doc, positions, pos_idx, v_end, i)
-            value_end = v_end
+            if pos_idx >= len(positions) or Int(positions[pos_idx]) != i:
+                raise parse_error(
+                    "internal: structural index desync at a string",
+                    doc.input.as_bytes(),
+                    i,
+                )
+            pos_idx += 1
+            if pos_idx >= len(positions):
+                raise parse_error(
+                    "unterminated string", doc.input.as_bytes(), i
+                )
+            var close_quote = Int(positions[pos_idx])
+            pos_idx += 1
+            value_end = close_quote + 1
+            value_header = _emit_text_slow[False](
+                bytes, doc.string_pool, i + 1, close_quote, False
+            )
 
         elif c == UInt8(ord("n")):
             if (
@@ -620,7 +467,9 @@ def parse_into_document(
             c >= UInt8(ord("0")) and c <= UInt8(ord("9"))
         ):
             var v_end = i
-            value_header = _emit_number(doc, v_end, i, n)
+            value_header = _emit_number_ptr(
+                bytes, doc.float_pool, doc.int_pool, v_end, i, n
+            )
             value_end = v_end
 
         else:
@@ -645,7 +494,7 @@ def parse_into_document(
             headers_scratch.append(value_header)
 
             var bytes2 = doc.input.as_bytes()
-            var j = _skip_ws(bytes2, value_end, n)
+            var j = skip_ws(bytes2, value_end, n)
             var top = stack[len(stack) - 1].copy()
             var is_array = top.kind == _FRAME_ARRAY
 
@@ -751,7 +600,7 @@ def parse_into_document(
                     )
             pos_idx += 1
 
-            var next_cursor = _skip_ws(bytes2, j + 1, n)
+            var next_cursor = skip_ws(bytes2, j + 1, n)
             if next_cursor >= n:
                 if is_array:
                     raise parse_error(
@@ -791,7 +640,7 @@ def parse_into_document(
     var bytes_final = doc.input.as_bytes()
     var t = root_value_end
     while t < n:
-        if not _is_ws(bytes_final[t]):
+        if not is_ws(bytes_final[t]):
             raise parse_error(
                 "trailing content after top-level value",
                 doc.input.as_bytes(),
@@ -844,33 +693,16 @@ def _parse_object_key(
     var key_close = Int(positions[pos_idx + 1])
     pos_idx += 2
 
-    var key_start = cursor + 1
-    var key_len = key_close - key_start
-    var flags = _check_string_body(doc, key_start, key_close)
+    var key_header = _emit_text_slow[True](
+        bytes, doc.key_pool, cursor + 1, key_close, False
+    )
 
-    var key_header: UInt64
-    if flags & STR_ESCAPE != 0:
-        # Slow path: keys with escapes still need allocation +
-        # interning. They are rare on real JSON corpora.
-        var unesc = unescape_json_string_span(bytes, key_start, key_close)
-        var key = String(unsafe_from_utf8=unesc)
-        var key_pool_idx = len(doc.key_pool)
-        doc.key_pool.append(key^)
-        key_header = pack_tape_entry(TAPE_TAG_KEY, UInt64(key_pool_idx))
-    else:
-        # Fast path: zero-copy KEY_INLINE -- store (offset, length)
-        # into input. No allocation, no memcpy, no key_pool append.
-        key_header = pack_tape_entry(
-            TAPE_TAG_KEY_INLINE,
-            pack_pair(UInt64(key_start), UInt64(key_len)),
-        )
-
-    var after_key = _skip_ws(bytes, key_close + 1, n)
+    var after_key = skip_ws(bytes, key_close + 1, n)
     if after_key >= n or bytes[after_key] != UInt8(ord(":")):
         raise parse_error(
             "expected ':' after object key", doc.input.as_bytes(), after_key
         )
-    var value_start = _skip_ws(bytes, after_key + 1, n)
+    var value_start = skip_ws(bytes, after_key + 1, n)
     if value_start >= n:
         raise parse_error(
             "missing value after ':'", doc.input.as_bytes(), after_key
@@ -889,248 +721,49 @@ def _parse_object_key(
     return value_start
 
 
-def _check_string_body(doc: Document, start: Int, end: Int) raises -> UInt8:
-    """Validate one string body and report what it contains.
-
-    Three rules that stage 2 did not enforce, all of which let a
-    malformed document through as a well-formed one:
-
-      * RFC 8259 section 7 forbids an unescaped character below
-        U+0020; raw tabs and newlines passed straight into the value.
-      * The four hexadecimal digits after a `\\u` escape were never
-        checked, and a malformed escape survived as literal text, so
-        a string containing one parsed into its own source spelling.
-      * RFC 3629 requires the bytes to be UTF-8; nothing validated
-        them, so overlong forms, encoded surrogates and truncated
-        sequences all reached `String`. The simdjson backend rejected
-        exactly these, so the two backends disagreed on which
-        documents exist.
-
-    Returns the scan flags, so the caller can take the zero-copy path
-    when there is nothing to expand.
-    """
-    var bytes = doc.input.as_bytes()
-    var flags = scan_string_body(bytes, start, end)
-
-    if flags & STR_CONTROL != 0:
-        var at = find_control_char(bytes, start, end)
-        raise parse_error(
-            "control character " + _byte_label(bytes[at]) + " in string",
-            bytes,
-            at,
-        )
-
-    if flags & STR_NON_ASCII != 0:
-        if not is_valid_utf8(bytes[start:end]):
-            var at = first_invalid_utf8(bytes, start, end)
-            raise parse_error("invalid UTF-8 in string", bytes, at)
-
-    if flags & STR_ESCAPE != 0:
-        var err_pos = start
-        var code = validate_escapes(bytes, start, end, False, err_pos)
-        if code == ESC_TRAILING_BACKSLASH:
-            raise parse_error("trailing backslash in string", bytes, err_pos)
-        if code == ESC_BAD_CHAR:
-            raise parse_error(
-                "invalid escape " + _escape_label(bytes[err_pos + 1]),
-                bytes,
-                err_pos,
-            )
-        if code != ESC_OK:
-            raise parse_error("invalid \\u escape", bytes, err_pos)
-
-    return flags
-
-
-def _emit_string(
-    mut doc: Document,
-    positions: List[UInt32],
-    mut pos_idx: Int,
-    mut value_end: Int,
-    open_quote: Int,
-) raises -> UInt64:
-    """Emit a STRING (clean, zero-copy slice into input) or
-    STRING_OWNED (post-unescape copy in `string_pool`) header.
-    Reads `positions` in place; advances `pos_idx` past the open and
-    close quotes."""
-    if pos_idx >= len(positions) or Int(positions[pos_idx]) != open_quote:
-        raise parse_error(
-            "internal: structural index desync at a string",
-            doc.input.as_bytes(),
-            open_quote,
-        )
-    pos_idx += 1
-    if pos_idx >= len(positions):
-        raise parse_error(
-            "unterminated string", doc.input.as_bytes(), open_quote
-        )
-    var close_quote = Int(positions[pos_idx])
-    pos_idx += 1
-    value_end = close_quote + 1
-
-    var start_idx = open_quote + 1
-    var end_idx = close_quote
-
-    var bytes = doc.input.as_bytes()
-    var flags = _check_string_body(doc, start_idx, end_idx)
-
-    if flags & STR_ESCAPE == 0:
-        return pack_tape_entry(
-            TAPE_TAG_STRING,
-            pack_pair(UInt64(start_idx), UInt64(end_idx - start_idx)),
-        )
-
-    var unescaped = unescape_json_string_span(bytes, start_idx, end_idx)
-    var s = String(unsafe_from_utf8=unescaped)
-    var pool_idx = len(doc.string_pool)
-    doc.string_pool.append(s^)
-    return pack_tape_entry(TAPE_TAG_STRING_OWNED, UInt64(pool_idx))
-
-
-@always_inline
-def _emit_number(
-    mut doc: Document,
-    mut value_end: Int,
-    start: Int,
-    n: Int,
-) raises -> UInt64:
-    """Parse one JSON number, enforcing the grammar of section 6.
-
-    Fast path handles the common case (0 or a 1-17 digit signed integer
-    fitting in the 60-bit inline tape slot) without constructing a
-    `NumberToken` or calling `scan_number`. Everything else -- floats,
-    wide integers, leading zeros, malformed tokens -- falls through to
-    `scan_number`, which stays the single authority on grammar and errors.
-    """
-    var bytes = doc.input.as_bytes()
-    var ptr = bytes.unsafe_ptr()
-    var p = start
-    var negative = ptr[unsafe_offset=p] == UInt8(ord("-"))
-    var dstart = p + Int(negative)
-    if dstart < n:
-        var lead = ptr[unsafe_offset=dstart]
-        if lead == UInt8(ord("0")) and not negative:
-            var i = dstart + 1
-            var after = ptr[unsafe_offset=i] if i < n else UInt8(0)
-            if not (
-                (after >= UInt8(ord("0")) and after <= UInt8(ord("9")))
-                or after == UInt8(ord("."))
-                or after == UInt8(ord("e"))
-                or after == UInt8(ord("E"))
-            ):
-                value_end = i
-                return pack_tape_entry(TAPE_TAG_INT, 0)
-        elif lead > UInt8(ord("0")) and lead <= UInt8(ord("9")):
-            var acc = UInt64(lead) - UInt64(ord("0"))
-            var i = dstart + 1
-            var stop = min(n, dstart + 17)
-            while i < stop:
-                var c = ptr[unsafe_offset=i]
-                if c < UInt8(ord("0")) or c > UInt8(ord("9")):
-                    break
-                acc = acc * 10 + UInt64(c) - UInt64(ord("0"))
-                i += 1
-            var after = ptr[unsafe_offset=i] if i < n else UInt8(0)
-            if not (
-                (after >= UInt8(ord("0")) and after <= UInt8(ord("9")))
-                or after == UInt8(ord("."))
-                or after == UInt8(ord("e"))
-                or after == UInt8(ord("E"))
-            ):
-                value_end = i
-                var signed = -Int64(acc) if negative else Int64(acc)
-                return pack_tape_entry(
-                    TAPE_TAG_INT, UInt64(signed) & _INLINE_PAYLOAD_MASK
-                )
-
-    var token = scan_number(bytes, start, n)
-
-    if token.kind == NUM_INVALID:
-        if token.err == NUM_ERR_LEADING_ZERO:
-            raise parse_error("leading zeros in number", bytes, token.end)
-        raise parse_error("invalid number", bytes, token.end)
-
-    value_end = token.end
-
-    if token.kind == NUM_FLOAT:
-        var pool_idx = len(doc.float_pool)
-        doc.float_pool.append(token.float_value)
-        return pack_tape_entry(TAPE_TAG_FLOAT, UInt64(pool_idx))
-
-    if token.kind == NUM_UINT:
-        var pool_idx = len(doc.int_pool)
-        doc.int_pool.append(bitcast[DType.int64](token.uint_value))
-        return pack_tape_entry(TAPE_TAG_UINT, UInt64(pool_idx))
-
-    if (
-        token.int_value >= -_INLINE_INT_LIMIT
-        and token.int_value < _INLINE_INT_LIMIT
-    ):
-        var payload = UInt64(token.int_value) & _INLINE_PAYLOAD_MASK
-        return pack_tape_entry(TAPE_TAG_INT, payload)
-    var int_idx = len(doc.int_pool)
-    doc.int_pool.append(token.int_value)
-    return pack_tape_entry(TAPE_TAG_INT_POOL, UInt64(int_idx))
-
-
 # ---------------------------------------------------------------------------
-# Fused Stage 2 fast path (zero `_skip_ws`, zero-rescan clean strings/keys,
+# Fused Stage 2 fast path (zero `skip_ws`, zero-rescan clean strings/keys,
 # hoisted raw pointers, 4-byte literal loads, raw-pointer tape/scratch writes)
 # ---------------------------------------------------------------------------
 
 
 @no_inline
-def _emit_string_slow(
+def _emit_text_slow[
+    is_key: Bool
+](
     input_bytes: Span[UInt8, _],
-    mut string_pool: List[String],
+    mut pool: List[String],
     start_idx: Int,
     end_idx: Int,
     clean_doc: Bool,
 ) raises -> UInt64:
-    """Cold path for strings that contain escapes or belong to a document
-    flagged by stage 1 as containing control chars or invalid UTF-8."""
-    if clean_doc:
-        var err_pos = start_idx
-        var code = validate_escapes(
-            input_bytes, start_idx, end_idx, False, err_pos
-        )
-        if code == ESC_TRAILING_BACKSLASH:
-            raise parse_error(
-                "trailing backslash in string", input_bytes, err_pos
-            )
-        if code == ESC_BAD_CHAR:
-            raise parse_error(
-                "invalid escape " + _escape_label(input_bytes[err_pos + 1]),
-                input_bytes,
-                err_pos,
-            )
-        if code != ESC_OK:
-            raise parse_error("invalid \\u escape", input_bytes, err_pos)
-        var unescaped = unescape_json_string_span(
-            input_bytes, start_idx, end_idx
-        )
-        var s = String(unsafe_from_utf8=unescaped)
-        var pool_idx = len(string_pool)
-        string_pool.append(s^)
-        return pack_tape_entry(TAPE_TAG_STRING_OWNED, UInt64(pool_idx))
+    """Validate and emit one string value (`is_key=False`) or object key
+    (`is_key=True`). Handles escaped text and documents not cleared by
+    stage 1's clean-ASCII fast path."""
+    comptime INLINE_TAG = TAPE_TAG_KEY_INLINE if is_key else TAPE_TAG_STRING
+    comptime OWNED_TAG = TAPE_TAG_KEY if is_key else TAPE_TAG_STRING_OWNED
 
-    var flags = scan_string_body(input_bytes, start_idx, end_idx)
-    if flags & STR_CONTROL != 0:
-        var at = find_control_char(input_bytes, start_idx, end_idx)
-        raise parse_error(
-            "control character " + _byte_label(input_bytes[at]) + " in string",
-            input_bytes,
-            at,
-        )
-    if flags & STR_NON_ASCII != 0:
-        if not is_valid_utf8(input_bytes[start_idx:end_idx]):
-            var at = first_invalid_utf8(input_bytes, start_idx, end_idx)
-            raise parse_error("invalid UTF-8 in string", input_bytes, at)
-    if flags & STR_ESCAPE == 0:
-        return pack_tape_entry(
-            TAPE_TAG_STRING,
-            pack_pair(UInt64(start_idx), UInt64(end_idx - start_idx)),
-        )
+    if not clean_doc:
+        var flags = scan_string_body(input_bytes, start_idx, end_idx)
+        if flags & STR_CONTROL != 0:
+            var at = find_control_char(input_bytes, start_idx, end_idx)
+            raise parse_error(
+                "control character "
+                + _byte_label(input_bytes[at])
+                + " in string",
+                input_bytes,
+                at,
+            )
+        if flags & STR_NON_ASCII != 0:
+            if not is_valid_utf8(input_bytes[start_idx:end_idx]):
+                var at = first_invalid_utf8(input_bytes, start_idx, end_idx)
+                raise parse_error("invalid UTF-8 in string", input_bytes, at)
+        if flags & STR_ESCAPE == 0:
+            return pack_tape_entry(
+                INLINE_TAG,
+                pack_pair(UInt64(start_idx), UInt64(end_idx - start_idx)),
+            )
+
     var err_pos = start_idx
     var code = validate_escapes(input_bytes, start_idx, end_idx, False, err_pos)
     if code == ESC_TRAILING_BACKSLASH:
@@ -1145,82 +778,22 @@ def _emit_string_slow(
         raise parse_error("invalid \\u escape", input_bytes, err_pos)
     var unescaped = unescape_json_string_span(input_bytes, start_idx, end_idx)
     var s = String(unsafe_from_utf8=unescaped)
-    var pool_idx = len(string_pool)
-    string_pool.append(s^)
-    return pack_tape_entry(TAPE_TAG_STRING_OWNED, UInt64(pool_idx))
+    var pool_idx = len(pool)
+    pool.append(s^)
+    return pack_tape_entry(OWNED_TAG, UInt64(pool_idx))
 
 
 @no_inline
-def _emit_key_slow(
-    input_bytes: Span[UInt8, _],
-    mut key_pool: List[String],
-    key_start: Int,
-    key_close: Int,
-    clean_doc: Bool,
-) raises -> UInt64:
-    """Cold path for object keys that contain escapes or belong to a
-    flagged document."""
-    if clean_doc:
-        var err_pos = key_start
-        var code = validate_escapes(
-            input_bytes, key_start, key_close, False, err_pos
-        )
-        if code == ESC_TRAILING_BACKSLASH:
-            raise parse_error(
-                "trailing backslash in string", input_bytes, err_pos
-            )
-        if code == ESC_BAD_CHAR:
-            raise parse_error(
-                "invalid escape " + _escape_label(input_bytes[err_pos + 1]),
-                input_bytes,
-                err_pos,
-            )
-        if code != ESC_OK:
-            raise parse_error("invalid \\u escape", input_bytes, err_pos)
-        var unesc = unescape_json_string_span(input_bytes, key_start, key_close)
-        var key = String(unsafe_from_utf8=unesc)
-        var key_pool_idx = len(key_pool)
-        key_pool.append(key^)
-        return pack_tape_entry(TAPE_TAG_KEY, UInt64(key_pool_idx))
-
-    var flags = scan_string_body(input_bytes, key_start, key_close)
-    if flags & STR_CONTROL != 0:
-        var at = find_control_char(input_bytes, key_start, key_close)
+def _raise_bad_delim(
+    input_bytes: Span[UInt8, _], stack: List[_Frame], v_end: Int
+) raises:
+    if len(stack) == 0:
         raise parse_error(
-            "control character " + _byte_label(input_bytes[at]) + " in string",
-            input_bytes,
-            at,
+            "trailing content after top-level value", input_bytes, v_end
         )
-    if flags & STR_NON_ASCII != 0:
-        if not is_valid_utf8(input_bytes[key_start:key_close]):
-            var at = first_invalid_utf8(input_bytes, key_start, key_close)
-            raise parse_error("invalid UTF-8 in string", input_bytes, at)
-    if flags & STR_ESCAPE != 0:
-        var err_pos = key_start
-        var code = validate_escapes(
-            input_bytes, key_start, key_close, False, err_pos
-        )
-        if code == ESC_TRAILING_BACKSLASH:
-            raise parse_error(
-                "trailing backslash in string", input_bytes, err_pos
-            )
-        if code == ESC_BAD_CHAR:
-            raise parse_error(
-                "invalid escape " + _escape_label(input_bytes[err_pos + 1]),
-                input_bytes,
-                err_pos,
-            )
-        if code != ESC_OK:
-            raise parse_error("invalid \\u escape", input_bytes, err_pos)
-        var unesc = unescape_json_string_span(input_bytes, key_start, key_close)
-        var key = String(unsafe_from_utf8=unesc)
-        var key_pool_idx = len(key_pool)
-        key_pool.append(key^)
-        return pack_tape_entry(TAPE_TAG_KEY, UInt64(key_pool_idx))
-    return pack_tape_entry(
-        TAPE_TAG_KEY_INLINE,
-        pack_pair(UInt64(key_start), UInt64(key_close - key_start)),
-    )
+    if stack[len(stack) - 1].kind == _FRAME_ARRAY:
+        raise parse_error("expected ',' or ']' in array", input_bytes, v_end)
+    raise parse_error("expected ',' or '}' in object", input_bytes, v_end)
 
 
 @always_inline
@@ -1257,7 +830,7 @@ def _parse_key_and_colon_fused[
             pack_pair(UInt64(k_start), UInt64(k_len)),
         )
     else:
-        key_header = _emit_key_slow(
+        key_header = _emit_text_slow[True](
             input_bytes, key_pool, k_start, k_close, clean_doc
         )
 
@@ -1425,7 +998,7 @@ def _parse_into_document_fused(
                     pack_pair(UInt64(start_idx), UInt64(str_len)),
                 )
             else:
-                value_header = _emit_string_slow(
+                value_header = _emit_text_slow[False](
                     input_bytes,
                     doc.string_pool,
                     start_idx,
@@ -1515,28 +1088,12 @@ def _parse_into_document_fused(
             value_header = _emit_number_ptr(
                 input_bytes, doc.float_pool, doc.int_pool, v_end, i, n
             )
-            if v_end < n:
-                if pos_idx >= npos or v_end < Int(
-                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
-                ):
-                    if not _is_ws(ptr[unsafe_offset=v_end]):
-                        if len(stack) == 0:
-                            raise parse_error(
-                                "trailing content after top-level value",
-                                doc.input.as_bytes(),
-                                v_end,
-                            )
-                        if stack[len(stack) - 1].kind == _FRAME_ARRAY:
-                            raise parse_error(
-                                "expected ',' or ']' in array",
-                                doc.input.as_bytes(),
-                                v_end,
-                            )
-                        raise parse_error(
-                            "expected ',' or '}' in object",
-                            doc.input.as_bytes(),
-                            v_end,
-                        )
+            if v_end < n and (
+                pos_idx >= npos
+                or v_end < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+            ):
+                if not is_ws(ptr[unsafe_offset=v_end]):
+                    _raise_bad_delim(doc.input.as_bytes(), stack, v_end)
 
         elif c == UInt8(ord("n")):
             if (
@@ -1549,28 +1106,12 @@ def _parse_into_document_fused(
                 )
             pos_idx += 1
             var v_end = i + 4
-            if v_end < n:
-                if pos_idx >= npos or v_end < Int(
-                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
-                ):
-                    if not _is_ws(ptr[unsafe_offset=v_end]):
-                        if len(stack) == 0:
-                            raise parse_error(
-                                "trailing content after top-level value",
-                                doc.input.as_bytes(),
-                                v_end,
-                            )
-                        if stack[len(stack) - 1].kind == _FRAME_ARRAY:
-                            raise parse_error(
-                                "expected ',' or ']' in array",
-                                doc.input.as_bytes(),
-                                v_end,
-                            )
-                        raise parse_error(
-                            "expected ',' or '}' in object",
-                            doc.input.as_bytes(),
-                            v_end,
-                        )
+            if v_end < n and (
+                pos_idx >= npos
+                or v_end < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+            ):
+                if not is_ws(ptr[unsafe_offset=v_end]):
+                    _raise_bad_delim(doc.input.as_bytes(), stack, v_end)
             value_header = pack_tape_entry(TAPE_TAG_NULL, 0)
 
         elif c == UInt8(ord("t")):
@@ -1584,28 +1125,12 @@ def _parse_into_document_fused(
                 )
             pos_idx += 1
             var v_end = i + 4
-            if v_end < n:
-                if pos_idx >= npos or v_end < Int(
-                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
-                ):
-                    if not _is_ws(ptr[unsafe_offset=v_end]):
-                        if len(stack) == 0:
-                            raise parse_error(
-                                "trailing content after top-level value",
-                                doc.input.as_bytes(),
-                                v_end,
-                            )
-                        if stack[len(stack) - 1].kind == _FRAME_ARRAY:
-                            raise parse_error(
-                                "expected ',' or ']' in array",
-                                doc.input.as_bytes(),
-                                v_end,
-                            )
-                        raise parse_error(
-                            "expected ',' or '}' in object",
-                            doc.input.as_bytes(),
-                            v_end,
-                        )
+            if v_end < n and (
+                pos_idx >= npos
+                or v_end < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+            ):
+                if not is_ws(ptr[unsafe_offset=v_end]):
+                    _raise_bad_delim(doc.input.as_bytes(), stack, v_end)
             value_header = pack_tape_entry(TAPE_TAG_BOOL, 1)
 
         elif c == UInt8(ord("f")):
@@ -1620,28 +1145,12 @@ def _parse_into_document_fused(
                 )
             pos_idx += 1
             var v_end = i + 5
-            if v_end < n:
-                if pos_idx >= npos or v_end < Int(
-                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
-                ):
-                    if not _is_ws(ptr[unsafe_offset=v_end]):
-                        if len(stack) == 0:
-                            raise parse_error(
-                                "trailing content after top-level value",
-                                doc.input.as_bytes(),
-                                v_end,
-                            )
-                        if stack[len(stack) - 1].kind == _FRAME_ARRAY:
-                            raise parse_error(
-                                "expected ',' or ']' in array",
-                                doc.input.as_bytes(),
-                                v_end,
-                            )
-                        raise parse_error(
-                            "expected ',' or '}' in object",
-                            doc.input.as_bytes(),
-                            v_end,
-                        )
+            if v_end < n and (
+                pos_idx >= npos
+                or v_end < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+            ):
+                if not is_ws(ptr[unsafe_offset=v_end]):
+                    _raise_bad_delim(doc.input.as_bytes(), stack, v_end)
             value_header = pack_tape_entry(TAPE_TAG_BOOL, 0)
 
         else:

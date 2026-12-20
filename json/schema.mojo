@@ -521,11 +521,7 @@ def _child_path(path: String, token: String) -> String:
 # Schema `pattern` is ECMA-262 and unanchored, so a bare pattern is a
 # search. A leading `^` or a trailing `$` is an anchor in ECMA-262 and
 # has to be honoured here rather than handed to the engine as a
-# literal, which is what the four modes below are for.
-comptime _PAT_SEARCH = 0
-comptime _PAT_FULL = 1
-comptime _PAT_PREFIX = 2
-comptime _PAT_SUFFIX = 3
+# literal.
 
 
 def _strip_prefix(s: String, count: Int) -> String:

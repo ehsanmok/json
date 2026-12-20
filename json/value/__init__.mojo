@@ -26,14 +26,10 @@ from .value import (
     ValueValuesIter,
     make_view_value,
     write_value,
-    _value_to_json,
 )
 from .raw_ops import (
     _extract_field_value,
     _extract_array_element,
-    _extract_json_value,
-    _count_array_elements,
-    _extract_object_keys,
     _parse_json_pointer,
 )
 from .node import (
@@ -50,9 +46,6 @@ from .node import (
 from .owned import (
     ArrayIndexMap,
     _value_to_owned,
-    _parse_owned_value,
     _owned_to_json,
-    _materialize_for_write,
-    _serialize_into_value,
     _set_at_pointer,
 )

@@ -31,7 +31,7 @@ from std.hash import Hasher
 from std.memory import ArcPointer, bitcast
 
 from ..pointer import array_index
-from .raw_ops import _parse_json_pointer, escape_json_string
+from .raw_ops import _parse_json_pointer
 from .node import (
     OwnedValue,
     OWNED_NULL,
@@ -45,10 +45,10 @@ from .node import (
 )
 from .owned import (
     ArrayIndexMap,
+    _IdentityIndexMap,
     _estimate_owned_bytes,
     _owned_to_json,
     _write_owned,
-    _write_owned_mapped,
     _set_at_pointer,
     _value_to_owned,
 )
@@ -69,7 +69,6 @@ from ..document import (
     TAPE_TAG_KEY_INLINE,
     TAPE_TAG_ARRAY,
     TAPE_TAG_OBJECT,
-    TAPE_TAG_KEY,
 )
 
 
@@ -718,7 +717,7 @@ struct Value(Boolable, Copyable, Equatable, Hashable, SizedRaising, Writable):
                 indent=indent,
             )
             _write_view[ascii_only, escape_solidus](
-                w, self._doc.value(), self._tape_idx, sort_keys
+                w, self._doc.value()[], self._tape_idx, sort_keys
             )
             return w^.finish_string()
         var ow = JsonWriter(
@@ -1716,36 +1715,6 @@ struct Value(Boolable, Copyable, Equatable, Hashable, SizedRaising, Writable):
 
 
 # ---------------------------------------------------------------------------
-# Value-dependent helpers
-# ---------------------------------------------------------------------------
-
-
-def _value_to_json(v: Value) -> String:
-    """Convert a Value to its JSON string representation.
-
-    Retained as a cross-module helper (re-exported from
-    `value/__init__.mojo`); it has no in-library callers. The docstring
-    used to describe splicing JSON text into a raw object/array string,
-    which is not how mutation has worked for some time -- `set` /
-    `append` edit the owned tree in place. The full-featured serializer
-    is `serialize.dumps`.
-    """
-    if v.is_null():
-        return "null"
-    elif v.is_bool():
-        return "true" if v.bool_value() else "false"
-    elif v.is_int():
-        return String(v.int_value())
-    elif v.is_float():
-        return String(v.float_value())
-    elif v.is_string():
-        return escape_json_string(v.string_value())
-    elif v.is_array() or v.is_object():
-        return v.raw_json()
-    return "null"
-
-
-# ---------------------------------------------------------------------------
 # Tape-backed view helpers
 # ---------------------------------------------------------------------------
 
@@ -1766,28 +1735,13 @@ def _make_view_child(doc: ArcPointer[Document], tape_idx: Int) -> Value:
     return Value(doc, tape_idx)
 
 
-def _view_to_json(v: Value) -> String:
-    """Serialize a value into a JSON string, whichever half is live.
-
-    Used by `Value.raw_json()` / `Value.__str__()` / equality
-    comparison. A tape view walks the tape recursively; an owned tree
-    serializes directly, without building a tape first. Non-raising: on
-    a corrupt tape the function returns a sentinel "<bad-tape>" string,
-    which is a strictly better failure mode than panicking inside
-    `__str__`.
-    """
-    if v._is_view():
-        return _emit_view_json(v._doc.value(), v._tape_idx)
-    return _owned_to_json(v._owned)
-
-
 def _emit_view_json(doc: ArcPointer[Document], tape_idx: Int) -> String:
     """Serialize a tape entry to JSON.
 
     Sizes a writer once, then walks the tape into it.
     """
     var w = JsonWriter(capacity=_estimate_view_bytes(doc))
-    _write_view(w, doc, tape_idx)
+    _write_view(w, doc[], tape_idx)
     return w^.finish_string()
 
 
@@ -1812,7 +1766,7 @@ def write_value(mut w: JsonWriter, v: Value):
     `String` and then being copied in.
     """
     if v._is_view():
-        _write_view(w, v._doc.value(), v._tape_idx)
+        _write_view(w, v._doc.value()[], v._tape_idx)
     else:
         _write_owned(w, v._owned)
 
@@ -1825,68 +1779,9 @@ def write_value[M: ArrayIndexMap](mut w: JsonWriter, v: Value, mapper: M):
     intermediate `Value` / `String` objects for clean tape strings and keys.
     """
     if v._is_view():
-        _write_view_mapped[M](w, v._doc.value()[], v._tape_idx, mapper)
+        _write_view[M=M](w, v._doc.value()[], v._tape_idx, False, mapper)
     else:
-        _write_owned_mapped[M](w, v._owned, mapper)
-
-
-def _write_view_mapped[
-    M: ArrayIndexMap, ascii_only: Bool = False, solidus: Bool = False
-](mut w: JsonWriter, d: Document, tape_idx: Int, mapper: M):
-    """Walk a tape entry into `w`, reordering arrays through `mapper`."""
-    var tag = d.get_tag(tape_idx)
-    if tag == TAPE_TAG_NULL:
-        w.write_null()
-        return
-    if tag == TAPE_TAG_BOOL:
-        w.write_bool(d.get_bool(tape_idx))
-        return
-    if tag == TAPE_TAG_INT or tag == TAPE_TAG_INT_POOL:
-        w.write_int(d.get_int(tape_idx))
-        return
-    if tag == TAPE_TAG_UINT:
-        w.write_uint(d.get_uint(tape_idx))
-        return
-    if tag == TAPE_TAG_FLOAT:
-        w.write_float(d.get_float(tape_idx))
-        return
-    if tag == TAPE_TAG_STRING or tag == TAPE_TAG_STRING_OWNED:
-        if tag == TAPE_TAG_STRING_OWNED:
-            w.write_string[ascii_only, solidus](
-                d.string_pool[Int(d.get_payload(tape_idx))]
-            )
-        else:
-            var off = d.get_string_offset(tape_idx)
-            w.write_string_span[ascii_only, solidus](
-                d.input.as_bytes()[off : off + d.get_string_length(tape_idx)]
-            )
-        return
-    if tag == TAPE_TAG_ARRAY:
-        var count = d.get_count(tape_idx)
-        var child_start = d.get_child_start(tape_idx)
-        w.open_container(UInt8(0x5B))
-        for i in range(count):
-            w.next_child(i == 0)
-            var src = mapper.map_index(i, count)
-            _write_view_mapped[M, ascii_only, solidus](
-                w, d, child_start + src, mapper
-            )
-        w.close_container(UInt8(0x5D), count == 0)
-        return
-    if tag == TAPE_TAG_OBJECT:
-        var pair_count = d.get_count(tape_idx)
-        var child_start = d.get_child_start(tape_idx)
-        w.open_container(UInt8(0x7B))
-        for i in range(pair_count):
-            w.next_child(i == 0)
-            _write_tape_key[ascii_only, solidus](w, d, child_start + 2 * i)
-            w.colon()
-            _write_view_mapped[M, ascii_only, solidus](
-                w, d, child_start + 2 * i + 1, mapper
-            )
-        w.close_container(UInt8(0x7D), pair_count == 0)
-        return
-    w.write_literal("<bad-tape>")
+        _write_owned[M=M](w, v._owned, False, mapper)
 
 
 def _member_order(d: Document, child_start: Int, pair_count: Int) -> List[Int]:
@@ -1930,24 +1825,17 @@ def _write_tape_key[
 
 
 def _write_view[
-    ascii_only: Bool = False, solidus: Bool = False
+    ascii_only: Bool = False,
+    solidus: Bool = False,
+    M: ArrayIndexMap = _IdentityIndexMap,
 ](
     mut w: JsonWriter,
-    doc: ArcPointer[Document],
+    d: Document,
     tape_idx: Int,
     sort_keys: Bool = False,
+    mapper: M = _IdentityIndexMap(),
 ):
-    """Walk a tape entry into `w`.
-
-    Recurses structurally but writes into one buffer, so a leaf's bytes
-    are copied exactly once. The previous version returned a fresh
-    `String` per node and concatenated it into its parent, which copied
-    every leaf's bytes once per ancestor level.
-
-    Non-raising, like the function it replaced: an unrecognised tag
-    emits a marker rather than panicking inside `__str__`.
-    """
-    ref d = doc[]
+    """Walk a tape entry into `w`, copying each leaf's bytes once."""
     var tag = d.get_tag(tape_idx)
     if tag == TAPE_TAG_NULL:
         w.write_null()
@@ -1981,7 +1869,10 @@ def _write_view[
         w.open_container(UInt8(0x5B))
         for i in range(count):
             w.next_child(i == 0)
-            _write_view[ascii_only, solidus](w, doc, child_start + i, sort_keys)
+            var src = mapper.map_index(i, count)
+            _write_view[ascii_only, solidus, M](
+                w, d, child_start + src, sort_keys, mapper
+            )
         w.close_container(UInt8(0x5D), count == 0)
         return
     if tag == TAPE_TAG_OBJECT:
@@ -1997,25 +1888,20 @@ def _write_view[
                     w, d, child_start + 2 * slot
                 )
                 w.colon()
-                _write_view[ascii_only, solidus](
-                    w, doc, child_start + 2 * slot + 1, sort_keys
+                _write_view[ascii_only, solidus, M](
+                    w, d, child_start + 2 * slot + 1, sort_keys, mapper
                 )
         else:
             for i in range(pair_count):
                 w.next_child(i == 0)
                 _write_tape_key[ascii_only, solidus](w, d, child_start + 2 * i)
                 w.colon()
-                _write_view[ascii_only, solidus](
-                    w, doc, child_start + 2 * i + 1, sort_keys
+                _write_view[ascii_only, solidus, M](
+                    w, d, child_start + 2 * i + 1, sort_keys, mapper
                 )
         w.close_container(UInt8(0x7D), pair_count == 0)
         return
     w.write_literal("<bad-tape>")
-
-
-def _escape_json_string(s: String) -> String:
-    """Deprecated shim: use `escape_json_string` from `raw_ops`."""
-    return escape_json_string(s)
 
 
 # ---------------------------------------------------------------------------

@@ -83,8 +83,6 @@ comptime NUM_ERR_GRAMMAR: UInt8 = 1
 """A byte appeared where the grammar does not allow it."""
 comptime NUM_ERR_LEADING_ZERO: UInt8 = 2
 """`01`, `-00`: a zero followed by another digit."""
-comptime NUM_ERR_RANGE: UInt8 = 3
-"""Magnitude overflows `Float64`."""
 
 comptime _MAX_EXP = 1000000
 """Exponents saturate here; past it the result is zero or an error anyway."""

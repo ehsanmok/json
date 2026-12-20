@@ -44,25 +44,3 @@ comptime CHAR_COMMA: UInt8 = 0x2C  # ','
 comptime CHAR_QUOTE: UInt8 = 0x22  # '"'
 comptime CHAR_BACKSLASH: UInt8 = 0x5C  # '\'
 comptime CHAR_NEWLINE: UInt8 = 0x0A  # '\n'
-
-
-def is_structural_char(c: UInt8) -> Bool:
-    """Check if a character is a JSON structural character."""
-    return (
-        c == CHAR_OPEN_BRACE
-        or c == CHAR_CLOSE_BRACE
-        or c == CHAR_OPEN_BRACKET
-        or c == CHAR_CLOSE_BRACKET
-        or c == CHAR_COLON
-        or c == CHAR_COMMA
-    )
-
-
-def is_open_bracket(c: UInt8) -> Bool:
-    """Check if character is an opening bracket."""
-    return c == CHAR_OPEN_BRACE or c == CHAR_OPEN_BRACKET
-
-
-def is_close_bracket(c: UInt8) -> Bool:
-    """Check if character is a closing bracket."""
-    return c == CHAR_CLOSE_BRACE or c == CHAR_CLOSE_BRACKET

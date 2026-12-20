@@ -2,20 +2,25 @@
 # Unified CPU/GPU parser with compile-time target and backend selection
 
 from std.collections import List
-from std.memory import unsafe_memcpy, ArcPointer
+from std.memory import ArcPointer
 
-from .value import Value, Null, make_view_value
-from .serialize import dumps
-from .cpu import SimdjsonTape
+from .config import ParserConfig, preprocess_json
 from .cpu import (
-    parse_cpu_native_tape,
-    parse_cpu_native_bytes,
-    parse_two_pass_tape,
+    SimdjsonTape,
     parse_bytes_to_document,
+    parse_cpu_native_bytes,
+    parse_cpu_native_tape,
+    parse_two_pass_tape,
 )
 from .cpu.validate import is_valid_utf8
 from .document import Document
-from .types import JSONInput, JSONResult
+from .ijson import check_no_unpaired_surrogates, check_unique_member_names
+from .lazy import LazyValue
+from .ndjson import _is_whitespace_only, _split_lines
+from .serialize import dumps
+from .streaming import StreamingParser
+from .unicode import unescape_json_string_span
+from .value import Value, make_view_value
 
 
 # =============================================================================
@@ -37,40 +42,6 @@ def _parse_cpu_simdjson(s: String) raises -> Value:
     var root_idx = doc.root()
     var arc = ArcPointer[Document](doc^)
     return make_view_value(arc, root_idx)
-
-
-def _parse_cpu_mojo(var s: String, max_depth: Int = 0) raises -> Value:
-    """Parse JSON using the two-pass CPU parser (stage 1 + stage 2)
-    into a tape-backed `Document`. The returned `Value` is a view over
-    that document.
-
-    The stage 1 default is SIMD (1.5x to 2.2x faster than the scalar
-    walker on the benchmark corpora). Differential testing routes
-    through `cpu.parse_cpu_native_tape[force_scalar=True]`.
-    """
-    return parse_cpu_native_tape(s^, max_depth=max_depth)
-
-
-def _parse_cpu[backend: StaticString = "simdjson"](s: String) raises -> Value:
-    """Parse JSON using specified CPU backend.
-
-    Parameters:
-        backend: "simdjson" (default, FFI) or "mojo" (two-pass native
-            parser).
-
-    Args:
-        s: JSON string to parse.
-
-    Returns:
-        Parsed Value.
-    """
-
-    comptime if backend == "simdjson":
-        return _parse_cpu_simdjson(s)
-    elif backend == "mojo":
-        return _parse_cpu_mojo(s)
-    else:
-        comptime assert False, "Unknown backend: use 'simdjson' or 'mojo'"
 
 
 def parse_string_scalar(s: String, start: Int) raises -> Value:
@@ -193,9 +164,9 @@ def _loads_value[
     the NDJSON form. Calls that mean "one value" come here instead.
     """
     comptime if target == "cpu":
-        return _parse_cpu_mojo(s^, max_depth=max_depth)
+        return parse_cpu_native_tape(s^, max_depth=max_depth)
     elif target == "cpu-simdjson":
-        return _parse_cpu["simdjson"](s)
+        return _parse_cpu_simdjson(s)
     elif target == "gpu":
         # The GPU pipeline cannot be reached from here. Mojo resolves
         # every import statement it can see, whether or not the branch
@@ -208,7 +179,7 @@ def _loads_value[
             False
         ), "target='gpu' moved in 0.4.0: install max-core and call json_gpu"
     else:
-        return _parse_cpu_mojo(s^, max_depth=max_depth)
+        return parse_cpu_native_tape(s^, max_depth=max_depth)
 
 
 def loads[target: StaticString = "cpu"](bytes: Span[UInt8, _]) raises -> Value:
@@ -310,10 +281,12 @@ def loads[
     var value: Value
     comptime if target == "cpu":
         if not config.allow_comments and not config.allow_trailing_comma:
-            value = _parse_cpu_mojo(s^, max_depth=config.max_depth)
+            value = parse_cpu_native_tape(s^, max_depth=config.max_depth)
         else:
             var preprocessed = preprocess_json(s, config)
-            value = _parse_cpu_mojo(preprocessed^, max_depth=config.max_depth)
+            value = parse_cpu_native_tape(
+                preprocessed^, max_depth=config.max_depth
+            )
     else:
         var preprocessed = preprocess_json(s, config)
         value = _loads_value[target](preprocessed^)
@@ -538,13 +511,3 @@ def load[streaming: Bool](path: String) raises -> StreamingParser:
         comptime assert False, "Use streaming=True for StreamingParser"
 
     return StreamingParser(path)
-
-
-from .config import ParserConfig
-from .ijson import check_no_unpaired_surrogates, check_unique_member_names
-from .lazy import LazyValue
-from .streaming import StreamingParser
-from .errors import json_parse_error
-from .unicode import unescape_json_string, unescape_json_string_span
-from .config import preprocess_json
-from .ndjson import _split_lines, _is_whitespace_only

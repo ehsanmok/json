@@ -17,29 +17,6 @@ def hex_digit_value(c: UInt8) -> Int:
     return -1
 
 
-def parse_unicode_escape(data: List[UInt8], start: Int) -> Int:
-    """Parse a 4-digit hex unicode escape sequence.
-
-    Args:
-        data: The byte span containing the escape.
-        start: Index of first hex digit (after backslash-u).
-
-    Returns:
-        The code point value, or -1 if invalid.
-    """
-    if start + 4 > len(data):
-        return -1
-
-    var result = 0
-    for i in range(4):
-        var digit = hex_digit_value(data[start + i])
-        if digit < 0:
-            return -1
-        result = result * 16 + digit
-
-    return result
-
-
 def parse_unicode_escape_span(data: Span[UInt8, _], start: Int) -> Int:
     """`parse_unicode_escape` overload that accepts a borrowed byte span.
 
@@ -184,101 +161,6 @@ def unescape_json_string_span(
                     encode_utf8(code_point, result)
                     i += 6
             else:
-                result.append(c)
-                i += 1
-        else:
-            result.append(c)
-            i += 1
-
-    return result^
-
-
-def unescape_json_string(
-    data: List[UInt8], start: Int, end: Int
-) -> List[UInt8]:
-    """Unescape a JSON string, handling all escape sequences including unicode.
-
-    Args:
-        data: The byte span containing the string content.
-        start: Start index (after opening quote).
-        end: End index (before closing quote).
-
-    Returns:
-        Unescaped bytes.
-    """
-    var result = List[UInt8](capacity=end - start)
-    var i = start
-
-    while i < end:
-        var c = data[i]
-
-        if c == UInt8(ord("\\")) and i + 1 < end:
-            var next = data[i + 1]
-
-            if next == UInt8(ord("n")):
-                result.append(0x0A)
-                i += 2
-            elif next == UInt8(ord("t")):
-                result.append(0x09)
-                i += 2
-            elif next == UInt8(ord("r")):
-                result.append(0x0D)
-                i += 2
-            elif next == UInt8(ord("\\")):
-                result.append(0x5C)
-                i += 2
-            elif next == UInt8(ord('"')):
-                result.append(0x22)
-                i += 2
-            elif next == UInt8(ord("/")):
-                result.append(0x2F)
-                i += 2
-            elif next == UInt8(ord("b")):
-                result.append(0x08)
-                i += 2
-            elif next == UInt8(ord("f")):
-                result.append(0x0C)
-                i += 2
-            elif next == UInt8(ord("u")):
-                # Unicode escape \uXXXX
-                var code_point = parse_unicode_escape(data, i + 2)
-                if code_point < 0:
-                    # Invalid escape, keep as-is
-                    result.append(c)
-                    i += 1
-                    continue
-
-                # Check for surrogate pair
-                if is_high_surrogate(code_point):
-                    # Look for low surrogate
-                    if (
-                        i + 10 < end
-                        and data[i + 6] == UInt8(ord("\\"))
-                        and data[i + 7] == UInt8(ord("u"))
-                    ):
-                        var low = parse_unicode_escape(data, i + 8)
-                        if is_low_surrogate(low):
-                            # Decode surrogate pair
-                            code_point = decode_surrogate_pair(code_point, low)
-                            i += 12  # \uXXXX\uXXXX
-                            encode_utf8(code_point, result)
-                            continue
-                    # Invalid surrogate - emit replacement character
-                    result.append(0xEF)
-                    result.append(0xBF)
-                    result.append(0xBD)
-                    i += 6
-                elif is_low_surrogate(code_point):
-                    # Orphan low surrogate - emit replacement character
-                    result.append(0xEF)
-                    result.append(0xBF)
-                    result.append(0xBD)
-                    i += 6
-                else:
-                    encode_utf8(code_point, result)
-                    i += 6  # \uXXXX
-            else:
-                # Unknown escape, keep the backslash and char
                 result.append(c)
                 i += 1
         else:

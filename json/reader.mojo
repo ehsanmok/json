@@ -25,9 +25,7 @@ from std.sys import simd_byte_width
 
 from .cpu.number_parse import (
     NUM_ERR_LEADING_ZERO,
-    NUM_FLOAT,
     NUM_INVALID,
-    NUM_UINT,
     parse_float_span,
     parse_int_checked,
     scan_number,
@@ -45,7 +43,6 @@ from .cpu.validate import (
     find_control_char,
     first_invalid_utf8,
     is_valid_utf8,
-    is_ws,
     skip_ws,
     validate_escapes,
 )
@@ -60,6 +57,19 @@ comptime _BLOCK: Int = simd_byte_width()
 """One native SIMD register, so a chunk costs one instruction."""
 comptime _MASK = _mask_dtype()
 """An unsigned integer wide enough to hold one bit per byte of a block."""
+
+
+@always_inline
+def _parent_after_state(
+    rel_depth: Int, stack_bits: UInt64, overflow_stack: List[UInt8]
+) -> Int:
+    var is_obj = (
+        ((stack_bits >> UInt64(rel_depth - 1)) & 1)
+        != 0 if rel_depth
+        <= 64 else overflow_stack[rel_depth - 65]
+        != 0
+    )
+    return 5 if is_obj else 8  # ST_OBJ_AFTER / ST_ARR_AFTER
 
 
 def _mask_dtype() -> DType:
@@ -897,14 +907,9 @@ struct JsonReader[origin: ImmOrigin](Movable):
                     if state == ST_OBJ_FIRST or state == ST_OBJ_KEY:
                         state = ST_OBJ_COLON
                     else:
-                        var parent_is_obj: Bool
-                        if rel_depth <= 64:
-                            parent_is_obj = (
-                                (stack_bits >> UInt64(rel_depth - 1)) & 1
-                            ) != 0
-                        else:
-                            parent_is_obj = overflow_stack[rel_depth - 65] != 0
-                        state = ST_OBJ_AFTER if parent_is_obj else ST_ARR_AFTER
+                        state = _parent_after_state(
+                            rel_depth, stack_bits, overflow_stack
+                        )
                     continue
 
                 var c = ptr[unsafe_offset=pos]
@@ -975,14 +980,9 @@ struct JsonReader[origin: ImmOrigin](Movable):
                                 )
                         self.pos = pos + 1
                         return (start_pos, self.pos)
-                    var parent_is_obj: Bool
-                    if rel_depth <= 64:
-                        parent_is_obj = (
-                            (stack_bits >> UInt64(rel_depth - 1)) & 1
-                        ) != 0
-                    else:
-                        parent_is_obj = overflow_stack[rel_depth - 65] != 0
-                    state = ST_OBJ_AFTER if parent_is_obj else ST_ARR_AFTER
+                    state = _parent_after_state(
+                        rel_depth, stack_bits, overflow_stack
+                    )
                 elif c == UInt8(ord(":")):
                     if state != ST_OBJ_COLON:
                         raise self.error_at("unexpected ':'", pos)
@@ -1078,14 +1078,9 @@ struct JsonReader[origin: ImmOrigin](Movable):
                             raise self.error_at(
                                 "unexpected character after value", end_p
                             )
-                    var parent_is_obj: Bool
-                    if rel_depth <= 64:
-                        parent_is_obj = (
-                            (stack_bits >> UInt64(rel_depth - 1)) & 1
-                        ) != 0
-                    else:
-                        parent_is_obj = overflow_stack[rel_depth - 65] != 0
-                    state = ST_OBJ_AFTER if parent_is_obj else ST_ARR_AFTER
+                    state = _parent_after_state(
+                        rel_depth, stack_bits, overflow_stack
+                    )
 
             # End of chunk (container still open): validate chunk control + UTF-8.
             if ctrl_in_str != 0:

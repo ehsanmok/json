@@ -1384,25 +1384,3 @@ def to_decimal(value: Float64) -> Tuple[UInt64, Int]:
         else:
             sig = s + 1
     return _strip_trailing_zeros(sig, k)
-
-
-def shortest_digits(
-    value: Float64, mut digits: Array[UInt8, 24]
-) -> Tuple[Int, Int]:
-    """Decimal digits of a finite non-zero positive `value`, and its exponent.
-
-    Retained for backward compatibility; hot-path writers call `to_decimal`
-    directly and emit two digits at a time.
-    """
-    var dec = to_decimal(value)
-    var sig = dec[0]
-    var exp = dec[1]
-    var tmp = Array[UInt8, 24](uninitialized=True)
-    var n = 0
-    while sig > 0:
-        tmp[n] = UInt8(0x30 + Int(sig % 10))
-        sig //= 10
-        n += 1
-    for i in range(n):
-        digits[i] = tmp[n - 1 - i]
-    return (n, exp)

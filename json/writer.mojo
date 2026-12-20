@@ -35,7 +35,7 @@ from std.memory.unsafe import pack_bits
 from std.sys.info import simd_width_of
 from std.utils.numerics import isfinite
 
-from .dtoa import shortest_digits, to_decimal
+from .dtoa import to_decimal
 
 
 comptime _SCAN_W = simd_width_of[DType.uint8]()
@@ -131,46 +131,9 @@ def _write_8_digits[o: MutOrigin](dst: Pointer[UInt8, o], v: UInt32):
 
 
 @always_inline
-def _write_uint_at[
+def _write_u32_tail[
     o: MutOrigin
-](dst: Pointer[UInt8, o], var x: UInt64, count: Int):
-    """Write `count` decimal digits of `x` into `dst[0 ..< count]` in 32-bit chunks.
-    """
-    if count <= 8:
-        var v = UInt32(x)
-        var write = count
-        while write >= 2:
-            var q = v // 100
-            var r = Int(v - q * 100)
-            v = q
-            write -= 2
-            dst.unsafe_store[width=2, alignment=1](write, _digit_pair(r))
-        if write == 1:
-            dst[] = UInt8(0x30 + Int(v))
-        return
-    if count <= 16:
-        var hi = x // 100_000_000
-        var lo = UInt32(x - hi * 100_000_000)
-        _write_8_digits(dst.unsafe_offset(count - 8), lo)
-        var v = UInt32(hi)
-        var write = count - 8
-        while write >= 2:
-            var q = v // 100
-            var r = Int(v - q * 100)
-            v = q
-            write -= 2
-            dst.unsafe_store[width=2, alignment=1](write, _digit_pair(r))
-        if write == 1:
-            dst[] = UInt8(0x30 + Int(v))
-        return
-    var hi9 = x // 100_000_000
-    var lo8 = UInt32(x - hi9 * 100_000_000)
-    _write_8_digits(dst.unsafe_offset(count - 8), lo8)
-    var hi1 = hi9 // 100_000_000
-    var mid8 = UInt32(hi9 - hi1 * 100_000_000)
-    _write_8_digits(dst.unsafe_offset(count - 16), mid8)
-    var v = UInt32(hi1)
-    var write = count - 16
+](dst: Pointer[UInt8, o], var v: UInt32, var write: Int):
     while write >= 2:
         var q = v // 100
         var r = Int(v - q * 100)
@@ -179,6 +142,51 @@ def _write_uint_at[
         dst.unsafe_store[width=2, alignment=1](write, _digit_pair(r))
     if write == 1:
         dst[] = UInt8(0x30 + Int(v))
+
+
+@always_inline
+def _write_1to4_digits[o: MutOrigin](dst: Pointer[UInt8, o], v: Int) -> Int:
+    """Write 1..4 decimal digits (`0 <= v < 10_000`) and return digit count."""
+    if v < 10:
+        dst[] = UInt8(0x30 + v)
+        return 1
+    if v < 100:
+        dst.unsafe_store[width=2, alignment=1](0, _digit_pair(v))
+        return 2
+    var hi = v // 100
+    var lo = v - hi * 100
+    if v < 1_000:
+        dst[] = UInt8(0x30 + hi)
+        dst.unsafe_store[width=2, alignment=1](1, _digit_pair(lo))
+        return 3
+    dst.unsafe_store[width=2, alignment=1](0, _digit_pair(hi))
+    dst.unsafe_store[width=2, alignment=1](2, _digit_pair(lo))
+    return 4
+
+
+@always_inline
+def _write_uint_at[
+    o: MutOrigin
+](dst: Pointer[UInt8, o], var x: UInt64, count: Int):
+    """Write `count` decimal digits of `x` into `dst[0 ..< count]` in 32-bit chunks.
+    """
+    if count <= 8:
+        _write_u32_tail(dst, UInt32(x), count)
+        return
+    if count <= 16:
+        var hi = x // 100_000_000
+        _write_8_digits(
+            dst.unsafe_offset(count - 8), UInt32(x - hi * 100_000_000)
+        )
+        _write_u32_tail(dst, UInt32(hi), count - 8)
+        return
+    var hi9 = x // 100_000_000
+    _write_8_digits(dst.unsafe_offset(count - 8), UInt32(x - hi9 * 100_000_000))
+    var hi1 = hi9 // 100_000_000
+    _write_8_digits(
+        dst.unsafe_offset(count - 16), UInt32(hi9 - hi1 * 100_000_000)
+    )
+    _write_u32_tail(dst, UInt32(hi1), count - 16)
 
 
 def _format_finite_float[
@@ -376,10 +384,6 @@ struct JsonWriter(Movable):
         self.pos += 1
 
     @always_inline
-    def _write_byte_unchecked(mut self, c: UInt8):
-        self._put(c)
-
-    @always_inline
     def _write_bytes_unchecked(mut self, src: Pointer[UInt8, _], count: Int):
         if count == 0:
             return
@@ -503,66 +507,21 @@ struct JsonWriter(Movable):
 
     @always_inline
     def _write_digits_unchecked(mut self, mag: UInt64, negative: Bool):
-        if mag < 10_000:
-            if negative:
-                self._put(UInt8(0x2D))
-            var v = Int(mag)
-            var dst = self.buf.unsafe_ptr().unsafe_offset(self.pos)
-            if v < 10:
-                dst[] = UInt8(0x30 + v)
-                self.pos += 1
-            elif v < 100:
-                dst.unsafe_store[width=2, alignment=1](0, _digit_pair(v))
-                self.pos += 2
-            elif v < 1_000:
-                var hi = v // 100
-                var lo = v - hi * 100
-                dst[] = UInt8(0x30 + hi)
-                dst.unsafe_store[width=2, alignment=1](1, _digit_pair(lo))
-                self.pos += 3
-            else:
-                var hi = v // 100
-                var lo = v - hi * 100
-                dst.unsafe_store[width=2, alignment=1](0, _digit_pair(hi))
-                dst.unsafe_store[width=2, alignment=1](2, _digit_pair(lo))
-                self.pos += 4
-            return
-        if mag < 100_000_000:
-            if negative:
-                self._put(UInt8(0x2D))
-            var v = Int(mag)
-            var dst = self.buf.unsafe_ptr().unsafe_offset(self.pos)
-            var hi4 = v // 10_000
-            var lo4 = v - hi4 * 10_000
-            var c = lo4 // 100
-            var d = lo4 - c * 100
-            var off: Int
-            if hi4 < 10:
-                dst[] = UInt8(0x30 + hi4)
-                off = 1
-            elif hi4 < 100:
-                dst.unsafe_store[width=2, alignment=1](0, _digit_pair(hi4))
-                off = 2
-            elif hi4 < 1_000:
-                var a = hi4 // 100
-                var b = hi4 - a * 100
-                dst[] = UInt8(0x30 + a)
-                dst.unsafe_store[width=2, alignment=1](1, _digit_pair(b))
-                off = 3
-            else:
-                var a = hi4 // 100
-                var b = hi4 - a * 100
-                dst.unsafe_store[width=2, alignment=1](0, _digit_pair(a))
-                dst.unsafe_store[width=2, alignment=1](2, _digit_pair(b))
-                off = 4
-            dst.unsafe_store[width=2, alignment=1](off, _digit_pair(c))
-            dst.unsafe_store[width=2, alignment=1](off + 2, _digit_pair(d))
-            self.pos += off + 4
-            return
-        var digits = _int_digits(mag)
         if negative:
             self._put(UInt8(0x2D))
         var dst = self.buf.unsafe_ptr().unsafe_offset(self.pos)
+        if mag < 10_000:
+            self.pos += _write_1to4_digits(dst, Int(mag))
+            return
+        if mag < 100_000_000:
+            var v = Int(mag)
+            var hi4 = v // 10_000
+            var lo4 = v - hi4 * 10_000
+            var off = _write_1to4_digits(dst, hi4)
+            _write_4_digits(dst.unsafe_offset(off), UInt32(lo4))
+            self.pos += off + 4
+            return
+        var digits = _int_digits(mag)
         _write_uint_at(dst, mag, digits)
         self.pos += digits
 
@@ -909,11 +868,6 @@ struct JsonWriter(Movable):
         self._put(_HEX[(code >> 4) & 0xF])
         self._put(_HEX[code & 0xF])
 
-    def _put_unicode_escape(mut self, code: Int):
-        """One `\\uXXXX` escape for a code point below U+10000."""
-        self.ensure(6)
-        self._put_unicode_escape_unchecked(code)
-
     @always_inline
     def _escape_one_unchecked(mut self, c: UInt8):
         """Emit the escape sequence without capacity check. Caller ensures >= 6 bytes.
@@ -950,11 +904,6 @@ struct JsonWriter(Movable):
             self._put(UInt8(0x30))
             self._put(_HEX[Int(c) >> 4])
             self._put(_HEX[Int(c) & 0xF])
-
-    def _escape_one(mut self, c: UInt8):
-        """Emit the escape sequence for one byte that needs it."""
-        self.ensure(6)
-        self._escape_one_unchecked(c)
 
     # --- structure ---------------------------------------------------
     #
