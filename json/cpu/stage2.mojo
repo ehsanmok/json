@@ -1461,17 +1461,16 @@ def _walk_fused_impl[
     stack.shrink(0)
 
 
-def parse_into_document_fused_into(
-    var input: String,
+def parse_document_in_place(
     index: StructuralIndex,
     mut doc: Document,
     mut headers_scratch: List[UInt64],
     mut stack: List[_Frame],
     max_depth: Int = 0,
 ) raises:
-    """In-place fused Stage 2 walker that reuses `doc`, `headers_scratch`,
-    and `stack` capacities across calls (used by `Parser`)."""
-    doc.input = input^
+    """In-place fused Stage 2 walker that reads from `doc.input` and reuses
+    `doc`, `headers_scratch`, and `stack` capacities across calls (used by
+    `Parser`)."""
     doc.clear_pools()
     var clean_doc = (
         (not index.has_control_in_string)
@@ -1482,6 +1481,20 @@ def parse_into_document_fused_into(
         _walk_fused_impl[True](doc, index, headers_scratch, stack, max_depth)
     else:
         _walk_fused_impl[False](doc, index, headers_scratch, stack, max_depth)
+
+
+def parse_into_document_fused_into(
+    var input: String,
+    index: StructuralIndex,
+    mut doc: Document,
+    mut headers_scratch: List[UInt64],
+    mut stack: List[_Frame],
+    max_depth: Int = 0,
+) raises:
+    """In-place fused Stage 2 walker that reuses `doc`, `headers_scratch`,
+    and `stack` capacities across calls."""
+    doc.input = input^
+    parse_document_in_place(index, doc, headers_scratch, stack, max_depth)
 
 
 def _parse_into_document_fused(

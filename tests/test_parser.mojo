@@ -1,8 +1,15 @@
 # Tests for CPU parsing (loads)
 
-from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from std.pathlib import Path
+from std.testing import (
+    assert_equal,
+    assert_true,
+    assert_false,
+    assert_raises,
+    TestSuite,
+)
 
-from json import ParserConfig, dumps, loads
+from json import Parser, ParserConfig, dumps, loads
 
 
 # =============================================================================
@@ -447,6 +454,107 @@ def test_loads_bytes_with_config_max_depth() raises:
     except:
         raised = True
     assert_true(raised, "ijson duplicate key must raise via bytes overload")
+
+
+def test_reusable_parser_dom_shapes_and_arena() raises:
+    """Reusable `Parser.parse()` across varying sizes, shapes, and escaped
+    strings/keys (exercising `unescaped_buf` arena reset and buffer reuse)."""
+    var parser = Parser()
+
+    # 1. Tiny primitive (SSO length)
+    var r0 = parser.parse("42")
+    assert_equal(Int(r0.int_value()), 42)
+
+    # 2. Larger object with escaped keys + escaped strings (heap buffer)
+    var big = String(
+        '{"k\\t1":"line1\\nline2\\u0021","arr":[1,2,3,12345678901234567,-9876543210],'
+        '"nested":{"msg":"hello\\uD83D\\uDE00","flag":true,"empty":null}}'
+    )
+    var r1 = parser.parse(big)
+    assert_equal(r1["k\t1"].string_value(), "line1\nline2!")
+    assert_equal(String(r1["k\t1"].string_span()), "line1\nline2!")
+    assert_equal(r1["arr"][3].int_value(), Int64(12345678901234567))
+    assert_equal(r1["arr"][4].int_value(), Int64(-9876543210))
+    assert_equal(r1["nested"]["msg"].string_value(), "hello\U0001F600")
+    assert_true(r1["nested"]["flag"].bool_value())
+    assert_true(r1["nested"]["empty"].is_null())
+    assert_equal(len(parser.document().string_pool), 0)
+    assert_equal(len(parser.document().key_pool), 0)
+    assert_true(len(parser.document().unescaped_buf) > 0)
+
+    # 3. Shrink back to a small clean document (must not retain stale arena bytes)
+    var r2 = parser.parse('{"x":"clean"}')
+    assert_equal(String(r2["x"].string_span()), "clean")
+    assert_equal(len(parser.document().unescaped_buf), 0)
+
+    # 4. Empty array / object
+    var r3 = parser.parse("[]")
+    assert_equal(len(r3), 0)
+    var r4 = parser.parse("{}")
+    assert_equal(len(r4), 0)
+
+
+def test_reusable_parser_error_recovery() raises:
+    """Failed `Parser.parse()` calls (syntax, max_depth, invalid UTF-8, empty)
+    must leave the workspace clean for subsequent valid parses."""
+    var parser = Parser()
+
+    var ok0 = parser.parse('{"seed":1}')
+    assert_equal(Int(ok0["seed"].int_value()), 1)
+
+    with assert_raises():
+        _ = parser.parse('{"broken": [1, 2,]}')
+
+    with assert_raises():
+        _ = parser.parse("[[[]]]", max_depth=2)
+
+    with assert_raises():
+        _ = parser.parse("")
+
+    var bad_utf8 = List[UInt8]()
+    bad_utf8.append(UInt8(ord('"')))
+    bad_utf8.append(UInt8(0xFF))
+    bad_utf8.append(UInt8(ord('"')))
+    with assert_raises():
+        _ = parser.parse(Span(bad_utf8))
+
+    # Subsequent valid parse must succeed cleanly with exact values.
+    var ok1 = parser.parse('{"recovered":"yes\\n1","n":123456789}')
+    assert_equal(ok1["recovered"].string_value(), "yes\n1")
+    assert_equal(ok1["n"].int_value(), Int64(123456789))
+
+
+def test_reusable_parser_iterate_ondemand() raises:
+    """Reusable `Parser.iterate()` across multiple documents and real corpus."""
+    var parser = Parser()
+
+    var s1 = String('{"skip":[1,2,{"nested":"val"}],"keep":"ok"}')
+    var d1 = parser.iterate(s1)
+    assert_equal(String(d1["keep"].string_span()), "ok")
+
+    var s2 = String('{"a":10,"b":"two\\nlines"}')
+    var d2 = parser.iterate(s2)
+    assert_equal(d2["a"].as_int(), 10)
+    assert_equal(d2["b"].as_string(), "two\nlines")
+
+    # Error in one iterate() does not poison the next iterate() or parse().
+    var bad = String('{"skip":"bad\nctrl","k":1}')
+    var d_bad = parser.iterate(bad)
+    with assert_raises():
+        _ = d_bad["k"]
+
+    var s3 = String('{"ok":true}')
+    assert_true(parser.iterate(s3)["ok"].as_bool())
+
+    var path = Path("benchmark/datasets/twitter.json")
+    if path.exists():
+        var raw = path.read_text()
+        var root = parser.parse(raw)
+        var dom_count = root["search_metadata"]["count"].int_value()
+        var od_doc = parser.iterate(raw)
+        assert_equal(
+            Int64(od_doc["search_metadata"]["count"].as_int()), dom_count
+        )
 
 
 def main() raises:

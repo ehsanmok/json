@@ -43,6 +43,7 @@ from json.document import (
     TAPE_TAG_BOOL,
 )
 from json.ondemand import on_demand
+from json.parser import Parser
 from json.value import Value
 
 
@@ -403,6 +404,101 @@ def _bench_ondemand_selective(
     _print_row(label, stats[0], stats[1], stats[2], file_size)
 
 
+def _bench_parser_parse_only(
+    json_str: String,
+    file_size: Int,
+    label: String,
+    num_warmup: Int,
+    num_iters: Int,
+) raises:
+    """Time reusable `Parser.parse(s^)` (zero input copy, reusable workspace).
+    """
+    var warm_pool = _make_pool(json_str, num_warmup)
+    var parser = Parser()
+    for _ in range(num_warmup):
+        var root = parser.parse(warm_pool.pop())
+        _ = root.is_object()
+
+    var pool = _make_pool(json_str, num_iters)
+    var times = List[Int](capacity=num_iters)
+    for _ in range(num_iters):
+        var s = pool.pop()
+        var t0 = perf_counter_ns()
+        var root = parser.parse(s^)
+        _ = root.is_object()
+        var t1 = perf_counter_ns()
+        times.append(t1 - t0)
+
+    var stats = _percentiles(times)
+    _print_row(label, stats[0], stats[1], stats[2], file_size)
+
+
+def _bench_parser_traverse_ref(
+    json_str: String,
+    file_size: Int,
+    label: String,
+    num_warmup: Int,
+    num_iters: Int,
+) raises:
+    """Time reusable `Parser.parse(s^)` + zero-refcount `ValueRef` DOM walk."""
+    var warm_pool = _make_pool(json_str, num_warmup)
+    var parser = Parser()
+    for _ in range(num_warmup):
+        var root = parser.parse(warm_pool.pop())
+        _ = _walk_ref(root)
+
+    var pool = _make_pool(json_str, num_iters)
+    var times = List[Int](capacity=num_iters)
+    for _ in range(num_iters):
+        var s = pool.pop()
+        var t0 = perf_counter_ns()
+        var root = parser.parse(s^)
+        _ = _walk_ref(root)
+        var t1 = perf_counter_ns()
+        times.append(t1 - t0)
+
+    var stats = _percentiles(times)
+    _print_row(label, stats[0], stats[1], stats[2], file_size)
+
+
+def _bench_parser_ondemand(
+    json_str: String,
+    file_size: Int,
+    label: String,
+    num_warmup: Int,
+    num_iters: Int,
+) raises:
+    """Time reusable `Parser.iterate` + `find_field(last_key).raw_json()`."""
+    var probe = on_demand(json_str)
+    if not probe.root().is_object():
+        return
+    var last_key = String()
+    for field in probe.as_object().items():
+        last_key = field.key_string()
+    if last_key.byte_length() == 0:
+        return
+
+    var bytes = json_str.as_bytes()
+    var parser = Parser()
+    var acc = 0
+    for _ in range(num_warmup):
+        var doc = parser.iterate(bytes)
+        acc += len(doc.find_field(last_key).raw_json())
+
+    var times = List[Int](capacity=num_iters)
+    for _ in range(num_iters):
+        var t0 = perf_counter_ns()
+        var doc = parser.iterate(bytes)
+        acc += len(doc.find_field(last_key).raw_json())
+        var t1 = perf_counter_ns()
+        times.append(t1 - t0)
+
+    if acc == -1:
+        print(acc)
+    var stats = _percentiles(times)
+    _print_row(label, stats[0], stats[1], stats[2], file_size)
+
+
 def main() raises:
     var args = argv()
     var path: String
@@ -453,6 +549,15 @@ def main() raises:
     )
     _bench_ondemand_selective(
         json_str, file_size, "ondemand_find (simd  )", num_warmup, num_iters
+    )
+    _bench_parser_parse_only(
+        json_str, file_size, "parser_parse  (reuse )", num_warmup, num_iters
+    )
+    _bench_parser_traverse_ref(
+        json_str, file_size, "parser_trav   (reuse )", num_warmup, num_iters
+    )
+    _bench_parser_ondemand(
+        json_str, file_size, "parser_ondem  (reuse )", num_warmup, num_iters
     )
     _bench_parse_traverse[True](
         json_str, file_size, "parse_traverse(scalar)", num_warmup, num_iters

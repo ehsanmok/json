@@ -83,7 +83,7 @@ Notes:
 """
 
 # Core API.
-from .parser import loads, load, parse_document
+from .parser import Parser, loads, load, parse_document
 from .document import Document
 from .serialize import dumps, dump
 from .config import ParserConfig, SerializerConfig

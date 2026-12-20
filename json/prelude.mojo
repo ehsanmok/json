@@ -53,7 +53,7 @@ prelude is the "first ten lines of code" surface, not the kitchen sink.
 """
 
 # Core entry points.
-from .parser import loads, load, parse_document
+from .parser import Parser, loads, load, parse_document
 from .ondemand import on_demand, on_demand_ndjson
 from .serialize import dumps, dump
 from .config import ParserConfig, SerializerConfig
