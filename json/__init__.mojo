@@ -155,8 +155,18 @@ from .schema import (
     validate,
 )
 
-# Streaming/lazy parsing (CPU only).
+# Streaming/lazy/on-demand parsing (CPU only).
 from .lazy import LazyValue
+from .ondemand import (
+    OnDemandArray,
+    OnDemandArrayIter,
+    OnDemandDocument,
+    OnDemandField,
+    OnDemandObject,
+    OnDemandObjectIter,
+    OnDemandValue,
+    on_demand,
+)
 from .streaming import StreamingParser, ArrayStreamingParser
 
 # Byte-level serialization sink.

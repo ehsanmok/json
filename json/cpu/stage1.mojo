@@ -65,7 +65,7 @@ comptime _CAT_WS_MASK: UInt8 = 0x60
 
 
 @always_inline
-def _classify_chunk[
+def classify_chunk[
     W: SIMDLength
 ](chunk: SIMD[DType.uint8, W]) -> SIMD[DType.uint8, W]:
     """Two-PSHUFB nibble-lookup classifier for structurals, quotes,
@@ -211,7 +211,7 @@ def _utf8_check_64(
 
 
 @no_inline
-def _utf8_check_64_state(
+def utf8_check_64_state(
     chunk: SIMD[DType.uint8, 64], mut utf8_state: UInt32, mut utf8_err: UInt8
 ):
     """Cold path for non-ASCII 64-byte chunks: runs Keiser-Lemire validation
@@ -366,7 +366,7 @@ def _parse_structural_simd_impl[
         # --- Fused UTF-8 validation (pure-ASCII fast skip) ----------------
         comptime if fused:
             if chunk.ge(UInt8(0x80)).reduce_or():
-                _utf8_check_64_state(chunk, utf8_state, utf8_err)
+                utf8_check_64_state(chunk, utf8_state, utf8_err)
             elif utf8_state != 0:
                 if (utf8_state >> 24) != 0:
                     utf8_err = 1
@@ -374,7 +374,7 @@ def _parse_structural_simd_impl[
 
         # --- Classify ----------------------------------------------------
         comptime W = SIMD[DType.uint8, SIMD_WIDTH]
-        var classified = _classify_chunk(chunk)
+        var classified = classify_chunk(chunk)
 
         var struct_mask = pack_bits[dtype=DType.uint64](
             (classified & W(_CAT_STRUCT_MASK)).ne(W(0))
@@ -492,7 +492,7 @@ def _parse_structural_simd_impl[
             for k in range(rem):
                 tail_vec[k] = ptr[unsafe_offset=i + k]
             if tail_vec.ge(UInt8(0x80)).reduce_or() or (utf8_state >> 24) != 0:
-                _utf8_check_64_state(tail_vec, utf8_state, utf8_err)
+                utf8_check_64_state(tail_vec, utf8_state, utf8_err)
 
     # Ensure tail has room for at most 63 positions.
     if out_len + 64 > out_cap:

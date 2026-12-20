@@ -41,6 +41,7 @@ from json.document import (
     TAPE_TAG_FLOAT,
     TAPE_TAG_BOOL,
 )
+from json.ondemand import on_demand
 from json.value import Value
 
 
@@ -360,6 +361,43 @@ def _bench_parse_traverse_ref[
     _print_row(label, stats[0], stats[1], stats[2], file_size)
 
 
+def _bench_ondemand_selective(
+    json_str: String,
+    file_size: Int,
+    label: String,
+    num_warmup: Int,
+    num_iters: Int,
+) raises:
+    """Time zero-copy On-Demand selective extraction of the last top-level
+    field (forcing SIMD container skipping across the whole document)."""
+    var probe = on_demand(json_str)
+    if not probe.root().is_object():
+        return
+    var last_key = String()
+    for field in probe.as_object().items():
+        last_key = field.key_string()
+    if last_key.byte_length() == 0:
+        return
+
+    var acc = 0
+    for _ in range(num_warmup):
+        var doc = on_demand(json_str)
+        acc += len(doc.find_field(last_key).raw_json())
+
+    var times = List[Int](capacity=num_iters)
+    for _ in range(num_iters):
+        var t0 = perf_counter_ns()
+        var doc = on_demand(json_str)
+        acc += len(doc.find_field(last_key).raw_json())
+        var t1 = perf_counter_ns()
+        times.append(t1 - t0)
+
+    if acc == -1:
+        print(acc)
+    var stats = _percentiles(times)
+    _print_row(label, stats[0], stats[1], stats[2], file_size)
+
+
 def main() raises:
     var args = argv()
     var path: String
@@ -407,6 +445,9 @@ def main() raises:
     )
     _bench_parse_traverse_ref[False](
         json_str, file_size, "parse_trav_ref(simd  )", num_warmup, num_iters
+    )
+    _bench_ondemand_selective(
+        json_str, file_size, "ondemand_find (simd  )", num_warmup, num_iters
     )
     _bench_parse_traverse[True](
         json_str, file_size, "parse_traverse(scalar)", num_warmup, num_iters

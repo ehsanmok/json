@@ -32,6 +32,8 @@ from .cpu.number_parse import (
     parse_int_checked,
     scan_number,
 )
+from .cpu.simd_clmul import find_escape_mask64, prefix_xor64
+from .cpu.stage1 import classify_chunk, utf8_check_64_state
 from .cpu.validate import (
     ESC_BAD_CHAR,
     ESC_LONE_SURROGATE,
@@ -715,30 +717,19 @@ struct JsonReader[origin: ImmOrigin](Movable):
     def skip_value(mut self) raises -> Tuple[Int, Int]:
         """Consume one value without binding it. Returns its byte range.
 
-        Used for a member no field wants, and to hand a subtree to a
-        type that parses itself. Validating rather than merely counting
-        brackets matters: an unknown field is still part of the
-        document, and accepting rubbish inside it would mean two
-        readers of the same bytes disagree about whether they are JSON.
+        Used for a member no field wants, On-Demand navigation, and to
+        hand a subtree to a type that parses itself. Containers are
+        skipped with a 64-byte SIMD CLMUL structural walker that enforces
+        full RFC 8259 validation (grammar, escapes, control bytes, UTF-8,
+        and nesting depth) without recursion or heap allocation.
         """
         self.skip_ws()
         var start = self.pos
         var c = self.peek()
-        if c == UInt8(ord("{")):
-            self.expect_object_begin()
-            var first = True
-            while self.next_member(first):
-                first = False
-                _ = self.read_key()
-                _ = self.skip_value()
-        elif c == UInt8(ord("[")):
-            self.expect_array_begin()
-            var first = True
-            while self.next_element(first):
-                first = False
-                _ = self.skip_value()
+        if c == UInt8(ord("{")) or c == UInt8(ord("[")):
+            return self._skip_container_simd(start)
         elif c == _QUOTE:
-            _ = self._string_bounds()
+            _ = self._string_bounds_at_quote()
         elif c == UInt8(ord("t")) or c == UInt8(ord("f")):
             _ = self.read_bool()
         elif c == UInt8(ord("n")):
@@ -751,6 +742,379 @@ struct JsonReader[origin: ImmOrigin](Movable):
                 raise self.error_at("invalid number", token.end)
             self.pos = token.end
         return (start, self.pos)
+
+    def _skip_container_simd(
+        mut self, start_pos: Int
+    ) raises -> Tuple[Int, Int]:
+        """Skip and validate one JSON object or array using 64-byte SIMD
+        structural classification, hardware CLMUL string masking, and
+        Keiser-Lemire UTF-8 validation."""
+        comptime ST_VAL = 0
+        comptime ST_OBJ_FIRST = 1
+        comptime ST_OBJ_KEY = 2
+        comptime ST_OBJ_COLON = 3
+        comptime ST_OBJ_VAL = 4
+        comptime ST_OBJ_AFTER = 5
+        comptime ST_ARR_FIRST = 6
+        comptime ST_ARR_VAL = 7
+        comptime ST_ARR_AFTER = 8
+        comptime _WORD_TRUE = bitcast[DType.uint32, 1](
+            SIMD[DType.uint8, 4](0x74, 0x72, 0x75, 0x65)
+        )
+        comptime _WORD_FALS = bitcast[DType.uint32, 1](
+            SIMD[DType.uint8, 4](0x66, 0x61, 0x6C, 0x73)
+        )
+        comptime _WORD_NULL = bitcast[DType.uint32, 1](
+            SIMD[DType.uint8, 4](0x6E, 0x75, 0x6C, 0x6C)
+        )
+        comptime W = SIMD[DType.uint8, 64]
+
+        var ptr = self.data.unsafe_ptr()
+        var n = len(self.data)
+        var i = start_pos
+        var rel_depth = 0
+        var stack_bits: UInt64 = 0
+        var overflow_stack = List[UInt8]()
+        var state = ST_VAL
+
+        var prev_in_string: UInt64 = 0
+        var prev_escape: UInt64 = 0
+        var prev_scalar: UInt64 = 0
+        var str_start = -1
+        var str_has_bslash = False
+        var utf8_state: UInt32 = 0
+        var utf8_err: UInt8 = 0
+
+        while i < n:
+            var chunk: W
+            var valid_len: Int
+            var is_tail = i + 64 > n
+            if not is_tail:
+                chunk = ptr.unsafe_load[width=64, alignment=1](i)
+                valid_len = 64
+            else:
+                chunk = W(0x20)
+                valid_len = n - i
+                for k in range(valid_len):
+                    chunk[k] = ptr[unsafe_offset=i + k]
+
+            var classified = classify_chunk(chunk)
+            var quote_mask = pack_bits[dtype=DType.uint64](classified.eq(W(1)))
+            var bslash_mask = pack_bits[dtype=DType.uint64](classified.eq(W(2)))
+
+            # Fast path A: entire 64-byte chunk sits inside a clean string.
+            if (
+                not is_tail
+                and quote_mask == 0
+                and bslash_mask == 0
+                and prev_in_string != 0
+                and prev_escape == 0
+            ):
+                if pack_bits[dtype=DType.uint64](chunk.lt(W(0x20))) != 0:
+                    raise self.error_at("control character in string", i)
+                if chunk.ge(W(0x80)).reduce_or():
+                    utf8_check_64_state(chunk, utf8_state, utf8_err)
+                elif utf8_state != 0:
+                    if (utf8_state >> 24) != 0:
+                        utf8_err = 1
+                    utf8_state = 0
+                if utf8_err != 0:
+                    raise self.error_at("invalid UTF-8 in string", i)
+                prev_scalar = 0
+                i += 64
+                continue
+
+            var struct_mask = pack_bits[dtype=DType.uint64](
+                (classified & W(0x1C)).ne(W(0))
+            )
+            var ws_mask = pack_bits[dtype=DType.uint64](
+                (classified & W(0x60)).ne(W(0))
+            )
+
+            var escape_mask = find_escape_mask64(bslash_mask, prev_escape)
+            var unescaped_quotes = quote_mask & ~escape_mask
+            var in_string_mask = prefix_xor64(unescaped_quotes) ^ prev_in_string
+            var ctrl_in_str = (
+                pack_bits[dtype=DType.uint64](chunk.lt(W(0x20)))
+                & in_string_mask
+            )
+            var non_scalar = (
+                struct_mask | ws_mask | in_string_mask | unescaped_quotes
+            )
+            var scalar_mask = ~non_scalar
+            var pseudo = scalar_mask & ~((scalar_mask << 1) | prev_scalar)
+            var emit_mask = (
+                (struct_mask & ~in_string_mask) | unescaped_quotes | pseudo
+            )
+            if is_tail and valid_len < 64:
+                var tail_valid = (UInt64(1) << UInt64(valid_len)) - 1
+                emit_mask &= tail_valid
+                ctrl_in_str &= tail_valid
+
+            var m = emit_mask
+            while m != 0:
+                var off = Int(count_trailing_zeros(m))
+                m &= m - 1
+                var pos = i + off
+
+                if str_start >= 0:
+                    # Closing quote of an open string.
+                    if str_start >= i:
+                        var rel_s = str_start - i
+                        var span_mask = ((UInt64(1) << UInt64(off)) - 1) & ~(
+                            (UInt64(1) << UInt64(rel_s)) - 1
+                        )
+                        if (bslash_mask & span_mask) != 0:
+                            str_has_bslash = True
+                    else:
+                        if (
+                            bslash_mask & ((UInt64(1) << UInt64(off)) - 1)
+                        ) != 0:
+                            str_has_bslash = True
+                    if str_has_bslash:
+                        var err_pos = str_start
+                        var code = validate_escapes(
+                            self.data,
+                            str_start,
+                            pos,
+                            self.strict_surrogates,
+                            err_pos,
+                        )
+                        if code != ESC_OK:
+                            if code == ESC_TRAILING_BACKSLASH:
+                                raise self.error_at(
+                                    "trailing backslash in string", err_pos
+                                )
+                            if code == ESC_BAD_CHAR:
+                                raise self.error_at("invalid escape", err_pos)
+                            if code == ESC_LONE_SURROGATE:
+                                raise self.error_at(
+                                    "unpaired surrogate escape", err_pos
+                                )
+                            raise self.error_at("invalid \\u escape", err_pos)
+                    str_start = -1
+                    str_has_bslash = False
+                    if state == ST_OBJ_FIRST or state == ST_OBJ_KEY:
+                        state = ST_OBJ_COLON
+                    else:
+                        var parent_is_obj: Bool
+                        if rel_depth <= 64:
+                            parent_is_obj = (
+                                (stack_bits >> UInt64(rel_depth - 1)) & 1
+                            ) != 0
+                        else:
+                            parent_is_obj = overflow_stack[rel_depth - 65] != 0
+                        state = ST_OBJ_AFTER if parent_is_obj else ST_ARR_AFTER
+                    continue
+
+                var c = ptr[unsafe_offset=pos]
+                if c == _QUOTE:
+                    if (
+                        state != ST_OBJ_FIRST
+                        and state != ST_OBJ_KEY
+                        and state != ST_OBJ_VAL
+                        and state != ST_ARR_FIRST
+                        and state != ST_ARR_VAL
+                    ):
+                        raise self.error_at("unexpected string", pos)
+                    str_start = pos + 1
+                    str_has_bslash = False
+                elif c == UInt8(ord("{")) or c == UInt8(ord("[")):
+                    if (
+                        state != ST_VAL
+                        and state != ST_OBJ_VAL
+                        and state != ST_ARR_FIRST
+                        and state != ST_ARR_VAL
+                    ):
+                        raise self.error_at("unexpected container start", pos)
+                    var is_obj = c == UInt8(ord("{"))
+                    rel_depth += 1
+                    if self.depth + rel_depth > self.max_depth:
+                        raise self.error_at(
+                            "nesting depth exceeds " + String(self.max_depth),
+                            pos,
+                        )
+                    if rel_depth <= 64:
+                        var bit = UInt64(1) << UInt64(rel_depth - 1)
+                        if is_obj:
+                            stack_bits |= bit
+                        else:
+                            stack_bits &= ~bit
+                    else:
+                        overflow_stack.append(UInt8(1) if is_obj else UInt8(0))
+                    state = ST_OBJ_FIRST if is_obj else ST_ARR_FIRST
+                elif c == UInt8(ord("}")) or c == UInt8(ord("]")):
+                    var is_brace = c == UInt8(ord("}"))
+                    if is_brace:
+                        if state != ST_OBJ_FIRST and state != ST_OBJ_AFTER:
+                            raise self.error_at("unexpected '}'", pos)
+                    else:
+                        if state != ST_ARR_FIRST and state != ST_ARR_AFTER:
+                            raise self.error_at("unexpected ']'", pos)
+                    if rel_depth > 64:
+                        _ = overflow_stack.pop()
+                    rel_depth -= 1
+                    if rel_depth == 0:
+                        var valid_before = (UInt64(1) << UInt64(off)) - 1
+                        if (ctrl_in_str & valid_before) != 0:
+                            raise self.error_at(
+                                "control character in string", i
+                            )
+                        var non_ascii_before = (
+                            pack_bits[dtype=DType.uint64](chunk.ge(W(0x80)))
+                            & valid_before
+                        )
+                        if non_ascii_before != 0 or utf8_state != 0:
+                            var end_vec = W(0x20)
+                            for k in range(off + 1):
+                                end_vec[k] = ptr[unsafe_offset=i + k]
+                            utf8_check_64_state(end_vec, utf8_state, utf8_err)
+                            if utf8_err != 0 or (utf8_state >> 24) != 0:
+                                raise self.error_at(
+                                    "invalid UTF-8 in string", i
+                                )
+                        self.pos = pos + 1
+                        return (start_pos, self.pos)
+                    var parent_is_obj: Bool
+                    if rel_depth <= 64:
+                        parent_is_obj = (
+                            (stack_bits >> UInt64(rel_depth - 1)) & 1
+                        ) != 0
+                    else:
+                        parent_is_obj = overflow_stack[rel_depth - 65] != 0
+                    state = ST_OBJ_AFTER if parent_is_obj else ST_ARR_AFTER
+                elif c == UInt8(ord(":")):
+                    if state != ST_OBJ_COLON:
+                        raise self.error_at("unexpected ':'", pos)
+                    state = ST_OBJ_VAL
+                elif c == UInt8(ord(",")):
+                    if state == ST_OBJ_AFTER:
+                        state = ST_OBJ_KEY
+                    elif state == ST_ARR_AFTER:
+                        state = ST_ARR_VAL
+                    else:
+                        raise self.error_at("unexpected ','", pos)
+                else:
+                    # Primitive token (true / false / null / number).
+                    if (
+                        state != ST_OBJ_VAL
+                        and state != ST_ARR_FIRST
+                        and state != ST_ARR_VAL
+                    ):
+                        raise self.error_at("unexpected token", pos)
+                    var end_p: Int
+                    if c == UInt8(ord("t")):
+                        if (
+                            pos + 4 <= n
+                            and bitcast[DType.uint32, 1](
+                                ptr.unsafe_load[width=4, alignment=1](pos)
+                            )
+                            == _WORD_TRUE
+                        ):
+                            end_p = pos + 4
+                        else:
+                            raise self.error_at("expected 'true' literal", pos)
+                    elif c == UInt8(ord("f")):
+                        if (
+                            pos + 5 <= n
+                            and bitcast[DType.uint32, 1](
+                                ptr.unsafe_load[width=4, alignment=1](pos)
+                            )
+                            == _WORD_FALS
+                            and ptr[unsafe_offset=pos + 4] == UInt8(0x65)
+                        ):
+                            end_p = pos + 5
+                        else:
+                            raise self.error_at("expected 'false' literal", pos)
+                    elif c == UInt8(ord("n")):
+                        if (
+                            pos + 4 <= n
+                            and bitcast[DType.uint32, 1](
+                                ptr.unsafe_load[width=4, alignment=1](pos)
+                            )
+                            == _WORD_NULL
+                        ):
+                            end_p = pos + 4
+                        else:
+                            raise self.error_at("expected 'null' literal", pos)
+                    elif c >= UInt8(ord("1")) and c <= UInt8(ord("9")):
+                        var p = pos + 1
+                        while p < n:
+                            var d = ptr[unsafe_offset=p]
+                            if d < UInt8(ord("0")) or d > UInt8(ord("9")):
+                                break
+                            p += 1
+                        if p < n and (
+                            ptr[unsafe_offset=p] == UInt8(ord("."))
+                            or ptr[unsafe_offset=p] == UInt8(ord("e"))
+                            or ptr[unsafe_offset=p] == UInt8(ord("E"))
+                        ):
+                            var tok = scan_number(self.data, pos, n)
+                            if tok.kind == NUM_INVALID:
+                                raise self.error_at("invalid number", tok.end)
+                            end_p = tok.end
+                        else:
+                            end_p = p
+                    else:
+                        var tok = scan_number(self.data, pos, n)
+                        if tok.kind == NUM_INVALID:
+                            if tok.err == NUM_ERR_LEADING_ZERO:
+                                raise self.error_at(
+                                    "leading zeros in number", tok.end
+                                )
+                            raise self.error_at("invalid number", tok.end)
+                        end_p = tok.end
+                    if end_p < n:
+                        var delim = ptr[unsafe_offset=end_p]
+                        if not (
+                            delim == UInt8(0x20)
+                            or delim == UInt8(0x0A)
+                            or delim == UInt8(0x0D)
+                            or delim == UInt8(0x09)
+                            or delim == UInt8(ord(","))
+                            or delim == UInt8(ord("}"))
+                            or delim == UInt8(ord("]"))
+                        ):
+                            raise self.error_at(
+                                "unexpected character after value", end_p
+                            )
+                    var parent_is_obj: Bool
+                    if rel_depth <= 64:
+                        parent_is_obj = (
+                            (stack_bits >> UInt64(rel_depth - 1)) & 1
+                        ) != 0
+                    else:
+                        parent_is_obj = overflow_stack[rel_depth - 65] != 0
+                    state = ST_OBJ_AFTER if parent_is_obj else ST_ARR_AFTER
+
+            # End of chunk (container still open): validate chunk control + UTF-8.
+            if ctrl_in_str != 0:
+                raise self.error_at("control character in string", i)
+            if chunk.ge(W(0x80)).reduce_or():
+                utf8_check_64_state(chunk, utf8_state, utf8_err)
+            elif utf8_state != 0:
+                if (utf8_state >> 24) != 0:
+                    utf8_err = 1
+                utf8_state = 0
+            if utf8_err != 0:
+                raise self.error_at("invalid UTF-8 in string", i)
+
+            if str_start >= 0:
+                if str_start >= i:
+                    var rel_s = str_start - i
+                    if rel_s < 64:
+                        var tail_mask = ~((UInt64(1) << UInt64(rel_s)) - 1)
+                        if (bslash_mask & tail_mask) != 0:
+                            str_has_bslash = True
+                else:
+                    if bslash_mask != 0:
+                        str_has_bslash = True
+
+            prev_in_string = UInt64(0) - ((in_string_mask >> 63) & 1)
+            prev_scalar = scalar_mask >> 63
+            i += 64
+
+        raise self.error_at("unterminated container", start_pos)
 
     # --- zero-allocation validated compact copying -------------------
 
