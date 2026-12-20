@@ -7,7 +7,7 @@ top-to-bottom and a returning reader can jump to the tier they need:
 examples/
 ├── basic/         first ten lines of code -- start here
 ├── intermediate/  real-world feature usage
-├── advanced/      perf-focused (GPU, lazy)
+├── advanced/      perf-focused (On-Demand, ValueRef, GPU, lazy)
 ```
 
 The examples on disk are the same files we run as part of `pixi run
@@ -33,6 +33,7 @@ pixi run example-jsonpath           # intermediate/jsonpath.mojo
 pixi run example-schema             # intermediate/schema_validation.mojo
 pixi run example-patch              # intermediate/json_patch.mojo
 pixi run example-lazy               # advanced/lazy_parsing.mojo
+pixi run example-ondemand           # advanced/ondemand_and_valueref.mojo
 pixi run example-gpu                # advanced/gpu_parsing.mojo
 
 # Or invoke mojo directly
@@ -81,6 +82,7 @@ have a real workload to optimise.
 | File | What it covers |
 |------|---|
 | `advanced/lazy_parsing.mojo` | `loads[lazy=True]` + `LazyValue`: type-specific getters, path-based access, when lazy beats full parse |
+| `advanced/ondemand_and_valueref.mojo` | `on_demand` / `on_demand_ndjson` zero-tape reads + JSON Pointer + `.decode[T]()`, `parse_document` + `ValueRef`, `Value.string_span()`, and `BorrowedStr` + `deserialize_json_borrowed` |
 | `advanced/gpu_parsing.mojo`  | `loads[target="gpu"]` / `load[target="gpu"]` imported from `json.gpu`: GPU pipeline on NVIDIA, AMD, and Apple Metal. Needs `max-core`; see [`json/gpu/LICENSE-GPU.md`](../json/gpu/LICENSE-GPU.md) |
 
 `advanced/gpu_parsing.mojo` runs the real GPU pipeline on NVIDIA,

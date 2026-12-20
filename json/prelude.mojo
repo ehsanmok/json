@@ -3,11 +3,14 @@
 A typical module that talks to JSON in Mojo touches the same handful
 of names: ``loads`` / ``dumps`` / ``load`` / ``dump`` for the Python-
 like entry points, ``Value`` / ``Null`` for the result type,
-``ParserConfig`` / ``SerializerConfig`` for the rare-tuning knob, and
-the reflection serde shortcuts ``serialize_json`` /
-``deserialize_json`` / ``try_deserialize_json``. ``json.prelude`` is
-the wildcard-importable shortcut for that exact set, so the canonical
-import block shrinks from 5-6 lines to one::
+``parse_document`` / ``on_demand`` / ``on_demand_ndjson`` for
+high-throughput zero-copy reading, ``ParserConfig`` /
+``SerializerConfig`` for the rare-tuning knob, and the reflection serde
+shortcuts ``serialize_json`` / ``deserialize_json`` /
+``deserialize_json_borrowed`` / ``BorrowedStr`` /
+``try_deserialize_json``. ``json.prelude`` is the wildcard-importable
+shortcut for that exact set, so the canonical import block shrinks
+from 5-6 lines to one::
 
     from json.prelude import *
 
@@ -50,7 +53,8 @@ prelude is the "first ten lines of code" surface, not the kitchen sink.
 """
 
 # Core entry points.
-from .parser import loads, load
+from .parser import loads, load, parse_document
+from .ondemand import on_demand, on_demand_ndjson
 from .serialize import dumps, dump
 from .config import ParserConfig, SerializerConfig
 
@@ -62,8 +66,10 @@ from .reflection import (
     serialize_json,
     serialize_value,
     deserialize_json,
+    deserialize_json_borrowed,
     deserialize_value,
     try_deserialize_json,
+    BorrowedStr,
     JsonSerializable,
     JsonDeserializable,
 )

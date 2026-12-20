@@ -81,10 +81,14 @@ fi
 # header. Order is roughly bottom-up so the first failure points at
 # the most primitive layer.
 ASAN_TESTS=(
-  # Document + Value tape lifetime
+  # Document + Value / ValueRef tape lifetime
   "tests/test_document.mojo"
   "tests/test_value.mojo"
+  "tests/test_valueref.mojo"
   "tests/test_value_mutation.mojo"
+  # Zero-tape On-Demand cursor + direct serializer writer
+  "tests/test_ondemand.mojo"
+  "tests/test_writer.mojo"
   # Two-pass CPU parser (stage 1 + stage 2 walker, UnsafePointer math)
   "tests/test_parser.mojo"
   "tests/test_stage1_equivalence.mojo"
