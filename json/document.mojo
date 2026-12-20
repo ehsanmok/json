@@ -72,6 +72,12 @@ comptime TAPE_TAG_INT_POOL: UInt8 = 10
 # `int_pool` as a bit pattern. JSON puts no upper bound on an integer,
 # and the alternative for this range was wrapping to a negative number.
 comptime TAPE_TAG_UINT: UInt8 = 11
+# Tag 12: escaped STRING value stored as an `(offset, length)` slice into
+# the flat `Document.unescaped_buf` byte arena (zero per-string heap alloc).
+comptime TAPE_TAG_STRING_ARENA: UInt8 = 12
+# Tag 13: escaped object KEY stored as an `(offset, length)` slice into
+# `Document.unescaped_buf`.
+comptime TAPE_TAG_KEY_ARENA: UInt8 = 13
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +157,7 @@ struct Document(Copyable):
     var tape: List[UInt64]
     var key_pool: List[String]
     var string_pool: List[String]
+    var unescaped_buf: List[UInt8]
     var float_pool: List[Float64]
     var int_pool: List[Int64]
 
@@ -159,6 +166,7 @@ struct Document(Copyable):
         self.tape = List[UInt64]()
         self.key_pool = List[String]()
         self.string_pool = List[String]()
+        self.unescaped_buf = List[UInt8]()
         self.float_pool = List[Float64]()
         self.int_pool = List[Int64]()
 
@@ -167,6 +175,7 @@ struct Document(Copyable):
         self.tape = List[UInt64]()
         self.key_pool = List[String]()
         self.string_pool = List[String]()
+        self.unescaped_buf = List[UInt8]()
         self.float_pool = List[Float64]()
         self.int_pool = List[Int64]()
 
@@ -176,9 +185,19 @@ struct Document(Copyable):
         d.tape = self.tape.copy()
         d.key_pool = self.key_pool.copy()
         d.string_pool = self.string_pool.copy()
+        d.unescaped_buf = self.unescaped_buf.copy()
         d.float_pool = self.float_pool.copy()
         d.int_pool = self.int_pool.copy()
         return d^
+
+    def clear_pools(mut self):
+        """Clear tape and side pools while preserving heap capacities."""
+        self.tape.clear()
+        self.key_pool.clear()
+        self.string_pool.clear()
+        self.unescaped_buf.clear()
+        self.float_pool.clear()
+        self.int_pool.clear()
 
     # ------------------------------------------------------------------
     # Builder helpers
@@ -367,6 +386,19 @@ struct Document(Copyable):
         var entry = self.tape[tape_idx]
         var tag = tape_tag(entry)
         var payload = tape_payload(entry)
+        if tag == TAPE_TAG_STRING_ARENA:
+            var offset = payload_hi30(payload)
+            var length = payload_lo30(payload)
+            return StringSpan[origin_of(self)](
+                unsafe_from_utf8=Span[UInt8, origin_of(self)](
+                    unsafe_ptr=(
+                        self.unescaped_buf.unsafe_ptr()
+                        .unsafe_offset(offset)
+                        .unsafe_origin_cast[origin_of(self)]()
+                    ),
+                    length=length,
+                )
+            )
         if tag == TAPE_TAG_STRING_OWNED:
             ref s = self.string_pool[Int(payload)]
             var raw = s.as_bytes()
@@ -414,6 +446,19 @@ struct Document(Copyable):
                     length=length,
                 )
             )
+        if tag == TAPE_TAG_KEY_ARENA:
+            var offset = payload_hi30(payload)
+            var length = payload_lo30(payload)
+            return StringSpan[origin_of(self)](
+                unsafe_from_utf8=Span[UInt8, origin_of(self)](
+                    unsafe_ptr=(
+                        self.unescaped_buf.unsafe_ptr()
+                        .unsafe_offset(offset)
+                        .unsafe_origin_cast[origin_of(self)]()
+                    ),
+                    length=length,
+                )
+            )
         ref s = self.key_pool[Int(payload)]
         var raw = s.as_bytes()
         return StringSpan[origin_of(self)](
@@ -436,6 +481,14 @@ struct Document(Copyable):
           string is read out of `string_pool` and returned as-is.
         """
         var tag = self.get_tag(tape_idx)
+        if tag == TAPE_TAG_STRING_ARENA:
+            var offset = self.get_string_offset(tape_idx)
+            var length = self.get_string_length(tape_idx)
+            return String(
+                unsafe_from_utf8=Span(self.unescaped_buf)[
+                    offset : offset + length
+                ]
+            )
         if tag == TAPE_TAG_STRING_OWNED:
             var pool_idx = Int(self.get_payload(tape_idx))
             return self.string_pool[pool_idx]
@@ -470,6 +523,14 @@ struct Document(Copyable):
             var length = self.get_string_length(tape_idx)
             return String(
                 unsafe_from_utf8=self.input.as_bytes()[offset : offset + length]
+            )
+        if tag == TAPE_TAG_KEY_ARENA:
+            var offset = self.get_string_offset(tape_idx)
+            var length = self.get_string_length(tape_idx)
+            return String(
+                unsafe_from_utf8=Span(self.unescaped_buf)[
+                    offset : offset + length
+                ]
             )
         var pool_idx = Int(self.get_payload(tape_idx))
         return self.key_pool[pool_idx]
@@ -645,7 +706,11 @@ struct ValueRef[origin: ImmOrigin](Copyable, ImplicitlyCopyable, Sized):
     @always_inline
     def is_string(self) -> Bool:
         var t = self.tag()
-        return t == TAPE_TAG_STRING or t == TAPE_TAG_STRING_OWNED
+        return (
+            t == TAPE_TAG_STRING
+            or t == TAPE_TAG_STRING_OWNED
+            or t == TAPE_TAG_STRING_ARENA
+        )
 
     @always_inline
     def is_array(self) -> Bool:
@@ -702,7 +767,11 @@ struct ValueRef[origin: ImmOrigin](Copyable, ImplicitlyCopyable, Sized):
         var t = self.tag()
         if t == TAPE_TAG_ARRAY or t == TAPE_TAG_OBJECT:
             return self._doc[].get_count(self._tape_idx)
-        if t == TAPE_TAG_STRING or t == TAPE_TAG_STRING_OWNED:
+        if (
+            t == TAPE_TAG_STRING
+            or t == TAPE_TAG_STRING_OWNED
+            or t == TAPE_TAG_STRING_ARENA
+        ):
             return len(self.string_span().as_bytes())
         return 0
 

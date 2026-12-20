@@ -35,6 +35,7 @@ from json.document import (
     TAPE_TAG_ARRAY,
     TAPE_TAG_STRING,
     TAPE_TAG_STRING_OWNED,
+    TAPE_TAG_STRING_ARENA,
     TAPE_TAG_INT,
     TAPE_TAG_INT_POOL,
     TAPE_TAG_UINT,
@@ -163,7 +164,11 @@ def _walk_ref(v: ValueRef[_]) -> Int:
         for child in v:
             sum += _walk_ref(child)
         return sum
-    if t == TAPE_TAG_STRING or t == TAPE_TAG_STRING_OWNED:
+    if (
+        t == TAPE_TAG_STRING
+        or t == TAPE_TAG_STRING_OWNED
+        or t == TAPE_TAG_STRING_ARENA
+    ):
         return len(v.string_span().as_bytes())
     if t == TAPE_TAG_INT or t == TAPE_TAG_INT_POOL:
         return Int(v.int_value())

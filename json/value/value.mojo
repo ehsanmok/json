@@ -66,7 +66,9 @@ from ..document import (
     TAPE_TAG_FLOAT,
     TAPE_TAG_STRING,
     TAPE_TAG_STRING_OWNED,
+    TAPE_TAG_STRING_ARENA,
     TAPE_TAG_KEY_INLINE,
+    TAPE_TAG_KEY_ARENA,
     TAPE_TAG_ARRAY,
     TAPE_TAG_OBJECT,
 )
@@ -1813,10 +1815,17 @@ def _member_order(d: Document, child_start: Int, pair_count: Int) -> List[Int]:
 def _write_tape_key[
     ascii_only: Bool, solidus: Bool
 ](mut w: JsonWriter, d: Document, tape_idx: Int):
-    if d.get_tag(tape_idx) == TAPE_TAG_KEY_INLINE:
+    var ktag = d.get_tag(tape_idx)
+    if ktag == TAPE_TAG_KEY_INLINE:
         var off = d.get_string_offset(tape_idx)
         w.write_string_span[ascii_only, solidus](
             d.input.as_bytes()[off : off + d.get_string_length(tape_idx)]
+        )
+    elif ktag == TAPE_TAG_KEY_ARENA:
+        var off = d.get_string_offset(tape_idx)
+        var length = d.get_string_length(tape_idx)
+        w.write_string_span[ascii_only, solidus](
+            Span(d.unescaped_buf)[off : off + length]
         )
     else:
         w.write_string[ascii_only, solidus](
@@ -1852,8 +1861,18 @@ def _write_view[
     if tag == TAPE_TAG_FLOAT:
         w.write_float(d.get_float(tape_idx))
         return
-    if tag == TAPE_TAG_STRING or tag == TAPE_TAG_STRING_OWNED:
-        if tag == TAPE_TAG_STRING_OWNED:
+    if (
+        tag == TAPE_TAG_STRING
+        or tag == TAPE_TAG_STRING_OWNED
+        or tag == TAPE_TAG_STRING_ARENA
+    ):
+        if tag == TAPE_TAG_STRING_ARENA:
+            var off = d.get_string_offset(tape_idx)
+            var length = d.get_string_length(tape_idx)
+            w.write_string_span[ascii_only, solidus](
+                Span(d.unescaped_buf)[off : off + length]
+            )
+        elif tag == TAPE_TAG_STRING_OWNED:
             w.write_string[ascii_only, solidus](
                 d.string_pool[Int(d.get_payload(tape_idx))]
             )
@@ -1928,7 +1947,11 @@ def _tag_kind(tag: UInt8) -> Int:
         return OWNED_UINT
     if tag == TAPE_TAG_FLOAT:
         return OWNED_FLOAT
-    if tag == TAPE_TAG_STRING or tag == TAPE_TAG_STRING_OWNED:
+    if (
+        tag == TAPE_TAG_STRING
+        or tag == TAPE_TAG_STRING_OWNED
+        or tag == TAPE_TAG_STRING_ARENA
+    ):
         return OWNED_STRING
     if tag == TAPE_TAG_ARRAY:
         return OWNED_ARRAY

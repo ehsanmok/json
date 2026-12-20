@@ -55,7 +55,7 @@ from .validate import (
     skip_ws,
     validate_escapes,
 )
-from ..unicode import unescape_json_string_span
+from ..unicode import unescape_json_string_span, validate_and_unescape_into
 from ..document import (
     Document,
     pack_tape_entry,
@@ -69,10 +69,12 @@ from ..document import (
     TAPE_TAG_FLOAT,
     TAPE_TAG_STRING,
     TAPE_TAG_STRING_OWNED,
+    TAPE_TAG_STRING_ARENA,
     TAPE_TAG_ARRAY,
     TAPE_TAG_OBJECT,
     TAPE_TAG_KEY,
     TAPE_TAG_KEY_INLINE,
+    TAPE_TAG_KEY_ARENA,
 )
 from .stage1_scalar import StructuralIndex, POS_HAS_ESCAPE, POS_OFFSET_MASK
 from .stage1 import parse_structural_simd_fused
@@ -784,36 +786,121 @@ def _emit_text_slow[
 
 
 @no_inline
+def _emit_text_arena[
+    is_key: Bool
+](
+    input_bytes: Span[UInt8, _],
+    mut unescaped_buf: List[UInt8],
+    mut pool: List[String],
+    start_idx: Int,
+    end_idx: Int,
+    clean_doc: Bool,
+) raises -> UInt64:
+    """Validate and emit one escaped/non-clean string or key into the flat
+    `Document.unescaped_buf` arena in a single pass (zero per-string alloc)."""
+    comptime INLINE_TAG = TAPE_TAG_KEY_INLINE if is_key else TAPE_TAG_STRING
+    comptime ARENA_TAG = TAPE_TAG_KEY_ARENA if is_key else TAPE_TAG_STRING_ARENA
+    comptime OWNED_TAG = TAPE_TAG_KEY if is_key else TAPE_TAG_STRING_OWNED
+
+    if not clean_doc:
+        var flags = scan_string_body(input_bytes, start_idx, end_idx)
+        if flags & STR_CONTROL != 0:
+            var at = find_control_char(input_bytes, start_idx, end_idx)
+            raise parse_error(
+                "control character "
+                + _byte_label(input_bytes[at])
+                + " in string",
+                input_bytes,
+                at,
+            )
+        if flags & STR_NON_ASCII != 0:
+            if not is_valid_utf8(input_bytes[start_idx:end_idx]):
+                var at = first_invalid_utf8(input_bytes, start_idx, end_idx)
+                raise parse_error("invalid UTF-8 in string", input_bytes, at)
+        if flags & STR_ESCAPE == 0:
+            return pack_tape_entry(
+                INLINE_TAG,
+                pack_pair(UInt64(start_idx), UInt64(end_idx - start_idx)),
+            )
+
+    var arena_start = len(unescaped_buf)
+    var err_pos = start_idx
+    var code = validate_and_unescape_into(
+        input_bytes, start_idx, end_idx, unescaped_buf, False, err_pos
+    )
+    if code != ESC_OK:
+        if code == ESC_TRAILING_BACKSLASH:
+            raise parse_error(
+                "trailing backslash in string", input_bytes, err_pos
+            )
+        if code == ESC_BAD_CHAR:
+            raise parse_error(
+                "invalid escape " + _escape_label(input_bytes[err_pos + 1]),
+                input_bytes,
+                err_pos,
+            )
+        raise parse_error("invalid \\u escape", input_bytes, err_pos)
+
+    var arena_len = len(unescaped_buf) - arena_start
+    if arena_start < (1 << 30) and arena_len < (1 << 30):
+        return pack_tape_entry(
+            ARENA_TAG,
+            pack_pair(UInt64(arena_start), UInt64(arena_len)),
+        )
+    # Fallback for documents with >= 1 GiB of escaped string bytes.
+    var s = String(
+        unsafe_from_utf8=Span(unescaped_buf)[
+            arena_start : arena_start + arena_len
+        ]
+    )
+    unescaped_buf.shrink(arena_start)
+    var pool_idx = len(pool)
+    pool.append(s^)
+    return pack_tape_entry(OWNED_TAG, UInt64(pool_idx))
+
+
+@no_inline
 def _raise_bad_delim(
-    input_bytes: Span[UInt8, _], stack: List[_Frame], v_end: Int
+    input_bytes: Span[UInt8, _],
+    stack_ptr: Pointer[_Frame, _],
+    depth: Int,
+    v_end: Int,
 ) raises:
-    if len(stack) == 0:
+    if depth == 0:
         raise parse_error(
             "trailing content after top-level value", input_bytes, v_end
         )
-    if stack[len(stack) - 1].kind == _FRAME_ARRAY:
+    if stack_ptr[unsafe_offset=depth - 1].kind == _FRAME_ARRAY:
         raise parse_error("expected ',' or ']' in array", input_bytes, v_end)
     raise parse_error("expected ',' or '}' in object", input_bytes, v_end)
 
 
+@no_inline
+def _grow_frame_stack(mut stack: List[_Frame], mut stack_cap: Int):
+    stack_cap *= 2
+    stack.resize(unsafe_uninit_length=stack_cap)
+
+
 @always_inline
-def _parse_key_and_colon_fused[
-    bo: Origin, po: Origin
+def _parse_key_and_colon_fused_loaded[
+    clean_doc: Bool, bo: Origin, po: Origin
 ](
     input_bytes: Span[UInt8, bo],
+    mut unescaped_buf: List[UInt8],
     mut key_pool: List[String],
     pos_ptr: Pointer[UInt32, po],
     npos: Int,
     mut pos_idx: Int,
     n: Int,
-    clean_doc: Bool,
+    raw_k: UInt32,
+    k_open: Int,
+    kb: UInt8,
 ) raises -> UInt64:
-    """Parse one object key and its following `:` from the fused token
-    index. Advances `pos_idx` past open quote, close quote, and colon."""
+    """Parse one object key and its following `:` from already-loaded
+    `(raw_k, k_open, kb)`. Advances `pos_idx` past open quote, close quote,
+    and colon."""
     var ptr = input_bytes.unsafe_ptr()
-    var raw_k = pos_ptr[unsafe_offset=pos_idx]
-    var k_open = Int(raw_k & POS_OFFSET_MASK)
-    if ptr[unsafe_offset=k_open] != UInt8(ord('"')):
+    if kb != UInt8(ord('"')):
         raise parse_error("expected string key", input_bytes, k_open)
     pos_idx += 1
     if pos_idx >= npos:
@@ -824,14 +911,19 @@ def _parse_key_and_colon_fused[
     var k_start = k_open + 1
     var k_len = k_close - k_start
     var key_header: UInt64
-    if clean_doc and (raw_k & POS_HAS_ESCAPE) == 0:
-        key_header = pack_tape_entry(
-            TAPE_TAG_KEY_INLINE,
-            pack_pair(UInt64(k_start), UInt64(k_len)),
-        )
+    comptime if clean_doc:
+        if (raw_k & POS_HAS_ESCAPE) == 0:
+            key_header = pack_tape_entry(
+                TAPE_TAG_KEY_INLINE,
+                pack_pair(UInt64(k_start), UInt64(k_len)),
+            )
+        else:
+            key_header = _emit_text_arena[True](
+                input_bytes, unescaped_buf, key_pool, k_start, k_close, True
+            )
     else:
-        key_header = _emit_text_slow[True](
-            input_bytes, key_pool, k_start, k_close, clean_doc
+        key_header = _emit_text_arena[True](
+            input_bytes, unescaped_buf, key_pool, k_start, k_close, False
         )
 
     if pos_idx >= npos:
@@ -848,6 +940,27 @@ def _parse_key_and_colon_fused[
 
 
 @always_inline
+def _is_direct_delim(b: UInt8) -> Bool:
+    """Fast check for immediate structural delimiters after a scalar token."""
+    return b == UInt8(ord(",")) or b == UInt8(ord("}")) or b == UInt8(ord("]"))
+
+
+@always_inline
+def _swar_8_digits(ptr: Pointer[UInt8, _], offset: Int) -> Int64:
+    """If `ptr[offset..offset+8]` are all ASCII digits, return their base-10
+    value (`0..99_999_999`); otherwise return `-1`."""
+    var chunk = ptr.unsafe_load[width=8](offset)
+    var d = chunk - SIMD[DType.uint8, 8](UInt8(ord("0")))
+    if not d.lt(SIMD[DType.uint8, 8](10)).reduce_and():
+        return -1
+    var d32 = d.cast[DType.uint32]()
+    comptime _W8 = SIMD[DType.uint32, 8](
+        10_000_000, 1_000_000, 100_000, 10_000, 1_000, 100, 10, 1
+    )
+    return Int64((d32 * _W8).reduce_add())
+
+
+@always_inline
 def _emit_number_ptr[
     bo: Origin
 ](
@@ -858,7 +971,7 @@ def _emit_number_ptr[
     start: Int,
     n: Int,
 ) raises -> UInt64:
-    """Fast number emitter using a hoisted input byte span."""
+    """Fast number emitter with SWAR 8-digit integer acceleration."""
     var ptr = input_bytes.unsafe_ptr()
     var negative = ptr[unsafe_offset=start] == UInt8(ord("-"))
     var dstart = start + Int(negative)
@@ -876,14 +989,25 @@ def _emit_number_ptr[
                 value_end = i
                 return pack_tape_entry(TAPE_TAG_INT, 0)
         elif lead > UInt8(ord("0")) and lead <= UInt8(ord("9")):
-            var acc = UInt64(lead) - UInt64(ord("0"))
-            var i = dstart + 1
+            var acc: UInt64 = 0
+            var i = dstart
             var stop = min(n, dstart + 17)
+            if i + 8 <= stop:
+                var block8 = _swar_8_digits(ptr, i)
+                if block8 >= 0:
+                    acc = UInt64(block8)
+                    i += 8
+                    if i + 8 <= stop:
+                        var block8_b = _swar_8_digits(ptr, i)
+                        if block8_b >= 0:
+                            acc = acc * 100_000_000 + UInt64(block8_b)
+                            i += 8
             while i < stop:
                 var c = ptr[unsafe_offset=i]
-                if c < UInt8(ord("0")) or c > UInt8(ord("9")):
+                var digit = c - UInt8(ord("0"))
+                if digit > UInt8(9):
                     break
-                acc = acc * 10 + UInt64(c) - UInt64(ord("0"))
+                acc = acc * 10 + UInt64(digit)
                 i += 1
             var after = ptr[unsafe_offset=i] if i < n else UInt8(0)
             if not (
@@ -928,19 +1052,23 @@ def _emit_number_ptr[
     return pack_tape_entry(TAPE_TAG_INT_POOL, UInt64(int_idx))
 
 
-def _parse_into_document_fused(
-    var input: String, index: StructuralIndex, max_depth: Int = 0
-) raises -> Document:
-    """Fast stage 2 walker for `parse_structural_simd_fused` indices.
+def _walk_fused_impl[
+    clean_doc: Bool
+](
+    mut doc: Document,
+    index: StructuralIndex,
+    mut headers_scratch: List[UInt64],
+    mut stack: List[_Frame],
+    max_depth: Int,
+) raises:
+    """Compile-time specialized fused Stage 2 walker writing directly into
+    `doc` using reusable `headers_scratch` and `stack` buffers.
 
-    Eliminates all `_skip_ws` calls (stage 1 emitted pseudo-structural
-    primitive starts), skips `scan_string_body` / `is_valid_utf8` on every
-    clean string and key (stage 1 validated UTF-8, control chars, and
-    stamped `POS_HAS_ESCAPE`), hoists all raw pointers once, uses 4-byte
-    loads for `null`/`true`/`fals`+`e`, and writes `headers_scratch` and
-    `doc.tape` directly via raw pointers.
+    Because every emitted tape entry consumes at least one structural or
+    pseudo-structural token in `index.positions`, pre-sizing both `doc.tape`
+    and `headers_scratch` to `npos + 8` eliminates all inner-loop capacity
+    checks on both buffers.
     """
-    var doc = Document(input^)
     var input_bytes = doc.input.as_bytes()
     var n = len(input_bytes)
     var ptr = input_bytes.unsafe_ptr()
@@ -950,24 +1078,29 @@ def _parse_into_document_fused(
     if npos == 0:
         raise parse_error("empty input", input_bytes, 0)
 
-    var clean_doc = (
-        (not index.has_control_in_string)
-        and (not index.has_invalid_utf8)
-        and index.has_escape_flags
+    var min_tape = npos + 8
+    var tape_cap = (
+        doc.tape.capacity() if doc.tape.capacity() > min_tape else min_tape
     )
-
-    var tape_cap = (npos * 2) // 3 + 16
-    doc.tape = List[UInt64](unsafe_uninit_length=tape_cap)
+    doc.tape.resize(unsafe_uninit_length=tape_cap)
     var tape_ptr = doc.tape.unsafe_ptr()
     var tape_len = 0
 
-    var scratch_cap = 1024
-    var headers_scratch = List[UInt64](unsafe_uninit_length=scratch_cap)
+    var scratch_cap = (
+        headers_scratch.capacity() if headers_scratch.capacity()
+        > min_tape else min_tape
+    )
+    headers_scratch.resize(unsafe_uninit_length=scratch_cap)
     var scratch_ptr = headers_scratch.unsafe_ptr()
     var scratch_len = 0
 
-    var stack = List[_Frame]()
-    stack.reserve(32)
+    var min_stack = max(max_depth + 4, 256) if max_depth > 0 else 256
+    var stack_cap = (
+        stack.capacity() if stack.capacity() > min_stack else min_stack
+    )
+    stack.resize(unsafe_uninit_length=stack_cap)
+    var stack_ptr = stack.unsafe_ptr()
+    var depth = 0
 
     var pos_idx = 0
     var root_header: UInt64 = 0
@@ -992,23 +1125,34 @@ def _parse_into_document_fused(
             pos_idx += 1
             var start_idx = i + 1
             var str_len = close_quote - start_idx
-            if clean_doc and (raw_pos & POS_HAS_ESCAPE) == 0:
-                value_header = pack_tape_entry(
-                    TAPE_TAG_STRING,
-                    pack_pair(UInt64(start_idx), UInt64(str_len)),
-                )
+            comptime if clean_doc:
+                if (raw_pos & POS_HAS_ESCAPE) == 0:
+                    value_header = pack_tape_entry(
+                        TAPE_TAG_STRING,
+                        pack_pair(UInt64(start_idx), UInt64(str_len)),
+                    )
+                else:
+                    value_header = _emit_text_arena[False](
+                        input_bytes,
+                        doc.unescaped_buf,
+                        doc.string_pool,
+                        start_idx,
+                        close_quote,
+                        True,
+                    )
             else:
-                value_header = _emit_text_slow[False](
+                value_header = _emit_text_arena[False](
                     input_bytes,
+                    doc.unescaped_buf,
                     doc.string_pool,
                     start_idx,
                     close_quote,
-                    clean_doc,
+                    False,
                 )
 
         elif c == UInt8(ord("{")):
             pos_idx += 1
-            if max_depth > 0 and len(stack) + 1 > max_depth:
+            if max_depth > 0 and depth + 1 > max_depth:
                 raise parse_error(
                     "JSON exceeds maximum depth of " + String(max_depth),
                     doc.input.as_bytes(),
@@ -1018,7 +1162,8 @@ def _parse_into_document_fused(
                 raise parse_error(
                     "unterminated object", doc.input.as_bytes(), n
                 )
-            var next_off = Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+            var next_raw = pos_ptr[unsafe_offset=pos_idx]
+            var next_off = Int(next_raw & POS_OFFSET_MASK)
             var nb = ptr[unsafe_offset=next_off]
             if nb == UInt8(ord("}")):
                 pos_idx += 1
@@ -1033,28 +1178,32 @@ def _parse_into_document_fused(
                         doc.input.as_bytes(),
                         next_off,
                     )
-                var headers_lo = scratch_len
-                stack.append(_Frame(_FRAME_OBJECT, headers_lo))
-                var key_header = _parse_key_and_colon_fused(
+                if depth == stack_cap:
+                    _grow_frame_stack(stack, stack_cap)
+                    stack_ptr = stack.unsafe_ptr()
+                stack_ptr[unsafe_offset=depth] = _Frame(
+                    _FRAME_OBJECT, scratch_len
+                )
+                depth += 1
+                var key_header = _parse_key_and_colon_fused_loaded[clean_doc](
                     input_bytes,
+                    doc.unescaped_buf,
                     doc.key_pool,
                     pos_ptr,
                     npos,
                     pos_idx,
                     n,
-                    clean_doc,
+                    next_raw,
+                    next_off,
+                    nb,
                 )
-                if scratch_len == scratch_cap:
-                    scratch_cap *= 2
-                    headers_scratch.resize(unsafe_uninit_length=scratch_cap)
-                    scratch_ptr = headers_scratch.unsafe_ptr()
                 scratch_ptr[unsafe_offset=scratch_len] = key_header
                 scratch_len += 1
                 continue
 
         elif c == UInt8(ord("[")):
             pos_idx += 1
-            if max_depth > 0 and len(stack) + 1 > max_depth:
+            if max_depth > 0 and depth + 1 > max_depth:
                 raise parse_error(
                     "JSON exceeds maximum depth of " + String(max_depth),
                     doc.input.as_bytes(),
@@ -1077,7 +1226,13 @@ def _parse_into_document_fused(
                         doc.input.as_bytes(),
                         next_off,
                     )
-                stack.append(_Frame(_FRAME_ARRAY, scratch_len))
+                if depth == stack_cap:
+                    _grow_frame_stack(stack, stack_cap)
+                    stack_ptr = stack.unsafe_ptr()
+                stack_ptr[unsafe_offset=depth] = _Frame(
+                    _FRAME_ARRAY, scratch_len
+                )
+                depth += 1
                 continue
 
         elif c == UInt8(ord("-")) or (
@@ -1088,12 +1243,17 @@ def _parse_into_document_fused(
             value_header = _emit_number_ptr(
                 input_bytes, doc.float_pool, doc.int_pool, v_end, i, n
             )
-            if v_end < n and (
-                pos_idx >= npos
-                or v_end < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
-            ):
-                if not is_ws(ptr[unsafe_offset=v_end]):
-                    _raise_bad_delim(doc.input.as_bytes(), stack, v_end)
+            if v_end < n:
+                var after = ptr[unsafe_offset=v_end]
+                if not _is_direct_delim(after):
+                    if (
+                        pos_idx >= npos
+                        or v_end
+                        < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+                    ) and not is_ws(after):
+                        _raise_bad_delim(
+                            doc.input.as_bytes(), stack_ptr, depth, v_end
+                        )
 
         elif c == UInt8(ord("n")):
             if (
@@ -1106,12 +1266,17 @@ def _parse_into_document_fused(
                 )
             pos_idx += 1
             var v_end = i + 4
-            if v_end < n and (
-                pos_idx >= npos
-                or v_end < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
-            ):
-                if not is_ws(ptr[unsafe_offset=v_end]):
-                    _raise_bad_delim(doc.input.as_bytes(), stack, v_end)
+            if v_end < n:
+                var after = ptr[unsafe_offset=v_end]
+                if not _is_direct_delim(after):
+                    if (
+                        pos_idx >= npos
+                        or v_end
+                        < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+                    ) and not is_ws(after):
+                        _raise_bad_delim(
+                            doc.input.as_bytes(), stack_ptr, depth, v_end
+                        )
             value_header = pack_tape_entry(TAPE_TAG_NULL, 0)
 
         elif c == UInt8(ord("t")):
@@ -1125,12 +1290,17 @@ def _parse_into_document_fused(
                 )
             pos_idx += 1
             var v_end = i + 4
-            if v_end < n and (
-                pos_idx >= npos
-                or v_end < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
-            ):
-                if not is_ws(ptr[unsafe_offset=v_end]):
-                    _raise_bad_delim(doc.input.as_bytes(), stack, v_end)
+            if v_end < n:
+                var after = ptr[unsafe_offset=v_end]
+                if not _is_direct_delim(after):
+                    if (
+                        pos_idx >= npos
+                        or v_end
+                        < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+                    ) and not is_ws(after):
+                        _raise_bad_delim(
+                            doc.input.as_bytes(), stack_ptr, depth, v_end
+                        )
             value_header = pack_tape_entry(TAPE_TAG_BOOL, 1)
 
         elif c == UInt8(ord("f")):
@@ -1145,12 +1315,17 @@ def _parse_into_document_fused(
                 )
             pos_idx += 1
             var v_end = i + 5
-            if v_end < n and (
-                pos_idx >= npos
-                or v_end < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
-            ):
-                if not is_ws(ptr[unsafe_offset=v_end]):
-                    _raise_bad_delim(doc.input.as_bytes(), stack, v_end)
+            if v_end < n:
+                var after = ptr[unsafe_offset=v_end]
+                if not _is_direct_delim(after):
+                    if (
+                        pos_idx >= npos
+                        or v_end
+                        < Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK)
+                    ) and not is_ws(after):
+                        _raise_bad_delim(
+                            doc.input.as_bytes(), stack_ptr, depth, v_end
+                        )
             value_header = pack_tape_entry(TAPE_TAG_BOOL, 0)
 
         else:
@@ -1162,21 +1337,18 @@ def _parse_into_document_fused(
 
         # --- ATTACH phase ---------------------------------------------
         while True:
-            if len(stack) == 0:
+            if depth == 0:
                 root_header = value_header
                 have_root = True
                 break
 
-            if scratch_len == scratch_cap:
-                scratch_cap *= 2
-                headers_scratch.resize(unsafe_uninit_length=scratch_cap)
-                scratch_ptr = headers_scratch.unsafe_ptr()
             scratch_ptr[unsafe_offset=scratch_len] = value_header
             scratch_len += 1
 
-            var top_idx = len(stack) - 1
-            var is_array = stack[top_idx].kind == _FRAME_ARRAY
-            var headers_lo = stack[top_idx].headers_lo
+            var is_array = (
+                stack_ptr[unsafe_offset=depth - 1].kind == _FRAME_ARRAY
+            )
+            var headers_lo = stack_ptr[unsafe_offset=depth - 1].headers_lo
 
             if pos_idx >= npos:
                 if is_array:
@@ -1204,9 +1376,8 @@ def _parse_into_document_fused(
                         "trailing comma in object", doc.input.as_bytes(), j
                     )
 
-                var next_i = Int(
-                    pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK
-                )
+                var next_raw = pos_ptr[unsafe_offset=pos_idx]
+                var next_i = Int(next_raw & POS_OFFSET_MASK)
                 var nb = ptr[unsafe_offset=next_i]
                 if nb == matching_close:
                     if is_array:
@@ -1226,19 +1397,18 @@ def _parse_into_document_fused(
                         )
                     break
 
-                var key_header = _parse_key_and_colon_fused(
+                var key_header = _parse_key_and_colon_fused_loaded[clean_doc](
                     input_bytes,
+                    doc.unescaped_buf,
                     doc.key_pool,
                     pos_ptr,
                     npos,
                     pos_idx,
                     n,
-                    clean_doc,
+                    next_raw,
+                    next_i,
+                    nb,
                 )
-                if scratch_len == scratch_cap:
-                    scratch_cap *= 2
-                    headers_scratch.resize(unsafe_uninit_length=scratch_cap)
-                    scratch_ptr = headers_scratch.unsafe_ptr()
                 scratch_ptr[unsafe_offset=scratch_len] = key_header
                 scratch_len += 1
                 break
@@ -1248,11 +1418,6 @@ def _parse_into_document_fused(
                 var count = scratch_len - headers_lo
                 var child_start = tape_len
                 if count > 0:
-                    if tape_len + count + 1 > tape_cap:
-                        var new_cap = max(tape_cap * 2, tape_len + count + 8)
-                        doc.tape.resize(unsafe_uninit_length=new_cap)
-                        tape_ptr = doc.tape.unsafe_ptr()
-                        tape_cap = new_cap
                     unsafe_memcpy(
                         dest=tape_ptr.unsafe_offset(child_start),
                         src=scratch_ptr.unsafe_offset(headers_lo),
@@ -1271,7 +1436,7 @@ def _parse_into_document_fused(
                         TAPE_TAG_OBJECT,
                         pack_pair(UInt64(count // 2), UInt64(child_start)),
                     )
-                _ = stack.pop()
+                depth -= 1
                 continue
 
             if is_array:
@@ -1289,10 +1454,50 @@ def _parse_into_document_fused(
             Int(pos_ptr[unsafe_offset=pos_idx] & POS_OFFSET_MASK),
         )
 
-    if tape_len >= tape_cap:
-        doc.tape.resize(unsafe_uninit_length=tape_len + 1)
-        tape_ptr = doc.tape.unsafe_ptr()
     tape_ptr[unsafe_offset=tape_len] = root_header
     tape_len += 1
     doc.tape.shrink(tape_len)
+    headers_scratch.shrink(0)
+    stack.shrink(0)
+
+
+def parse_into_document_fused_into(
+    var input: String,
+    index: StructuralIndex,
+    mut doc: Document,
+    mut headers_scratch: List[UInt64],
+    mut stack: List[_Frame],
+    max_depth: Int = 0,
+) raises:
+    """In-place fused Stage 2 walker that reuses `doc`, `headers_scratch`,
+    and `stack` capacities across calls (used by `Parser`)."""
+    doc.input = input^
+    doc.clear_pools()
+    var clean_doc = (
+        (not index.has_control_in_string)
+        and (not index.has_invalid_utf8)
+        and index.has_escape_flags
+    )
+    if clean_doc:
+        _walk_fused_impl[True](doc, index, headers_scratch, stack, max_depth)
+    else:
+        _walk_fused_impl[False](doc, index, headers_scratch, stack, max_depth)
+
+
+def _parse_into_document_fused(
+    var input: String, index: StructuralIndex, max_depth: Int = 0
+) raises -> Document:
+    """Fast stage 2 walker for `parse_structural_simd_fused` indices."""
+    var doc = Document(input^)
+    var headers_scratch = List[UInt64]()
+    var stack = List[_Frame]()
+    var clean_doc = (
+        (not index.has_control_in_string)
+        and (not index.has_invalid_utf8)
+        and index.has_escape_flags
+    )
+    if clean_doc:
+        _walk_fused_impl[True](doc, index, headers_scratch, stack, max_depth)
+    else:
+        _walk_fused_impl[False](doc, index, headers_scratch, stack, max_depth)
     return doc^

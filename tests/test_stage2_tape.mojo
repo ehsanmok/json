@@ -31,12 +31,14 @@ from json.document import (
     TAPE_TAG_FLOAT,
     TAPE_TAG_STRING,
     TAPE_TAG_STRING_OWNED,
+    TAPE_TAG_STRING_ARENA,
     TAPE_TAG_ARRAY,
     TAPE_TAG_OBJECT,
     TAPE_TAG_KEY,
     TAPE_TAG_KEY_INLINE,
+    TAPE_TAG_KEY_ARENA,
 )
-from json import dumps, loads
+from json import dumps, loads, parse_document
 from json.value import Value
 
 
@@ -78,7 +80,11 @@ def _assert_tape_value_matches_value(
         assert_equal(d.get_float(tape_idx), v.float_value(), label + ": float")
         return
 
-    if tag == Int(TAPE_TAG_STRING) or tag == Int(TAPE_TAG_STRING_OWNED):
+    if (
+        tag == Int(TAPE_TAG_STRING)
+        or tag == Int(TAPE_TAG_STRING_OWNED)
+        or tag == Int(TAPE_TAG_STRING_ARENA)
+    ):
         assert_true(v.is_string(), label + ": expected string")
         assert_equal(d.get_string(tape_idx), v.string_value(), label + ": str")
         return
@@ -110,7 +116,8 @@ def _assert_tape_value_matches_value(
             var key_tag = Int(d.get_tag(key_idx))
             assert_true(
                 key_tag == Int(TAPE_TAG_KEY)
-                or key_tag == Int(TAPE_TAG_KEY_INLINE),
+                or key_tag == Int(TAPE_TAG_KEY_INLINE)
+                or key_tag == Int(TAPE_TAG_KEY_ARENA),
                 label + ": key tag",
             )
             assert_equal(
@@ -183,6 +190,27 @@ def test_root_primitive_escaped_string() raises:
     assert_equal(Int(d.get_tag(d.root())), Int(TAPE_TAG_STRING_OWNED))
     assert_equal(d.get_string(d.root()), String("hi\nworld"))
     assert_equal(len(d.string_pool), 1)
+
+
+def test_fused_escaped_string_and_key_arena() raises:
+    var d = parse_document(
+        String('{"k\\t1": "hi\\nworld\\u0021\\uD83D\\uDE00"}')
+    )
+    var root = d.root()
+    assert_equal(Int(d.get_tag(root)), Int(TAPE_TAG_OBJECT))
+    var child_start = d.get_child_start(root)
+    assert_equal(Int(d.get_tag(child_start)), Int(TAPE_TAG_KEY_ARENA))
+    assert_equal(Int(d.get_tag(child_start + 1)), Int(TAPE_TAG_STRING_ARENA))
+    assert_equal(d.get_key(child_start), String("k\t1"))
+    assert_equal(String(d.get_key_span(child_start)), String("k\t1"))
+    assert_equal(d.get_string(child_start + 1), String("hi\nworld!\U0001F600"))
+    assert_equal(
+        String(d.get_string_span(child_start + 1)),
+        String("hi\nworld!\U0001F600"),
+    )
+    assert_equal(len(d.string_pool), 0)
+    assert_equal(len(d.key_pool), 0)
+    assert_true(len(d.unescaped_buf) > 0)
 
 
 def test_array_layout_flat() raises:

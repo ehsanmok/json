@@ -39,6 +39,7 @@ from ..document import (
     TAPE_TAG_FLOAT,
     TAPE_TAG_STRING,
     TAPE_TAG_STRING_OWNED,
+    TAPE_TAG_STRING_ARENA,
     TAPE_TAG_ARRAY,
     TAPE_TAG_OBJECT,
 )
@@ -69,7 +70,11 @@ def _view_to_owned(d: Document, tape_idx: Int) raises -> OwnedValue:
         return OwnedValue.make_uint(d.get_uint(tape_idx))
     if tag == TAPE_TAG_FLOAT:
         return OwnedValue.make_float(d.get_float(tape_idx))
-    if tag == TAPE_TAG_STRING or tag == TAPE_TAG_STRING_OWNED:
+    if (
+        tag == TAPE_TAG_STRING
+        or tag == TAPE_TAG_STRING_OWNED
+        or tag == TAPE_TAG_STRING_ARENA
+    ):
         return OwnedValue.make_string(d.get_string(tape_idx))
     if tag == TAPE_TAG_ARRAY:
         var count = d.get_count(tape_idx)
