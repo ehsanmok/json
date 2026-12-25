@@ -73,7 +73,7 @@ bracket-matching pass: the tape adapter consumes only
 
 ## CPU Backends
 
-### Pure Mojo Backend (Default) (two-pass parser)
+### Pure Mojo Backend (Default): two-pass parser
 
 **Implementation:** Stage 1 builds a structural index of every byte
 offset whose character is `{ } [ ] : , "` (outside string literals).

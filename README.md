@@ -279,7 +279,7 @@ The project uses four pixi environments:
 |---|---|---|
 | `default` | nothing | `tests`, `tests-cpu`, `tests-e2e`, `examples` |
 | `gpu` | max-core | `tests-gpu`, `tests-all`, `bench-gpu`, `bench-gpu-apple` |
-| `dev` | gpu, plus mojodoc, pre-commit, gdown, sysroot pin, gxx | `format`, `format-check`, `docs`, `bench-cpu`, `tests-asan`, `download-*` |
+| `dev` | gpu, plus mojodoc, pre-commit, gdown | `format`, `format-check`, `docs`, `bench-cpu`, `tests-asan`, `download-*` |
 | `fuzz` | mozz on top of `dev` | `fuzz-loads`, `fuzz-simdjson`, `fuzz-value-access`, `fuzz-jsonpath`, `fuzz-ndjson`, `fuzz-all` |
 
 Common tasks (run with `pixi run [-e <env>] <task>`):
