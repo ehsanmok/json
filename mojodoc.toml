@@ -7,8 +7,9 @@ repository = "https://github.com/ehsanmok/json"
 accent = "#f97316"
 mode = "auto"
 logo = "docs/logo.svg"
-favicon = "docs/logo.svg"
-footer = "MIT License · Built with mojodoc"
+favicon = "docs/favicon.svg"
+custom_css = "docs/brand.css"
+footer = "json v0.5.0 · MIT"
 
 [nav]
 order = [
@@ -46,13 +47,14 @@ hide = [
   "value.raw_ops",
 ]
 links = [
+  "Tutorial|/docs/tutorial/01-loads-and-dumps/index.html",
   "GitHub|https://github.com/ehsanmok/json",
 ]
 
 [pages]
 dir = "docs"
 title = "Guides"
-sections = ["Start here", "Guides", "Internals"]
+sections = ["Start here", "Tutorial", "Guides", "Internals"]
 
 [llms]
 enabled = true

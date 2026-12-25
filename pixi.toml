@@ -74,7 +74,7 @@ python = ">=3.10"         # Required to host pypi dependencies (gdown)
 make = ">=4.4.1,<5"       # Used by the optional Makefile build path
 git = ">=2"               # For cloning cuJSON (optional, NVIDIA benchmarks only)
 pre-commit = ">=4.2.0,<5"
-mojodoc = { git = "https://github.com/ehsanmok/mojodoc.git", tag = "v0.2.0" }
+mojodoc = { git = "https://github.com/ehsanmok/mojodoc.git", tag = "v0.3.0" }
 
 [feature.dev.pypi-dependencies]
 gdown = ">=5.0"           # Google Drive CLI for downloading benchmark datasets
@@ -199,8 +199,8 @@ bench-serde = { cmd = "bash -c 'benchmark/build/bench_serde \"$@\"' _", depends-
 
 
 # Docs
-docs = "mojodoc ./json --open"
-docs-build = "mojodoc ./json --out-dir target/doc --base-url https://ehsanmok.github.io/json/"
+docs = "mojodoc serve ./json --open"
+docs-build = "mojodoc build ./json --out-dir target/doc --base-url https://ehsanmok.github.io/json/"
 
 # ------------------------------------------------------------------
 # Fuzz tasks (mozz). Live under `fuzz` env (`pixi run -e fuzz <task>`).
