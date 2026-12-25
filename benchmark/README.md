@@ -1,6 +1,6 @@
 # json Benchmarks
 
-Comprehensive benchmarks comparing json against reference implementations (cuJSON for GPU, simdjson for CPU).
+Benchmarks comparing json against reference implementations (cuJSON for GPU, simdjson for CPU).
 
 ## Quick Start
 
@@ -38,7 +38,7 @@ run is reproducible and no fixture files are needed:
 | `message` | flat scalars: bool, int32, int64, float64, two strings |
 | `document` | a nested struct plus a list of structs |
 | `telemetry` | two homogeneous lists, one of them 32 floats |
-| `strings` | a 32-element string list -- escape and copy bound |
+| `strings` | a 32-element string list, escape and copy bound |
 | `event` | string-heavy record plus a list of key/value structs |
 
 Each is wrapped in a `{"items": [...]}` batch so one code path serves
@@ -70,7 +70,7 @@ is checked once per lane, outside the timed region.
 `bench-serde` measures this library against its own previous versions.
 To find out how it compares with the other pure-Mojo JSON libraries you
 need all of them on one machine under one timing protocol, which is what
-`benchmark/compare/` does -- an ignored directory you create locally:
+`benchmark/compare/` does. It is an ignored directory you create locally:
 
 ```bash
 cd benchmark/compare && pixi run fetch && pixi run run
@@ -83,7 +83,7 @@ something you reproduce rather than something you take on trust. It
 generates its own environment, fetches the other libraries at pinned
 versions, and runs the same fixtures and the same calibrated protocol
 used here, plus a third lane that re-parses each document with its
-whitespace and member order changed -- the difference between a general
+whitespace and member order changed. That shows the difference between a general
 JSON reader and a decoder specialized to one byte layout. The
 directory's own README records the version pins and the ways in which
 the three are not doing identical work.
@@ -143,8 +143,8 @@ Both benches share the same protocol:
 
 Two workloads per parser:
 
-* **`parse_only`** -- `loads(...)` and peek the root tag.
-* **`parse_traverse`** -- parse + recursively visit every leaf via
+* `parse_only`: `loads(...)` and peek the root tag.
+* `parse_traverse`: parse + recursively visit every leaf via
   the public `Value` API (the realistic workload).
 
 | Corpus | Size | simdjson `parse_only` | mojo `parse_only` (simd) | simdjson `parse_traverse` | mojo `parse_traverse` (simd) |
@@ -153,7 +153,7 @@ Two workloads per parser:
 | `citm_catalog.json` | 1.7 MB | 0.440 ms / 3.92 GB/s | 1.09 ms / 1.58 GB/s | 0.528 ms / 3.27 GB/s | 2.49 ms / 0.69 GB/s |
 
 The Mojo `parse_traverse` cost is ~2x the `parse_only` cost on
-both corpora -- traversal walks every tape slot and materializes
+both corpora: traversal walks every tape slot and materializes
 zero-copy keys/strings on demand. There is no on-access re-parse,
 no raw substring rescan, and no per-iteration allocation other
 than the document itself.
@@ -174,7 +174,7 @@ competitive with the native Mojo path for several releases.
 
 ## Important: GPU Benchmarks Require Large Files
 
-**GPU benchmarks are only meaningful for files >100MB.** For smaller files, GPU launch overhead dominates and results are misleading. Always use large datasets (e.g., `twitter_large_record.json`) for GPU performance evaluation.
+GPU benchmarks are only meaningful for files >100MB. For smaller files, GPU launch overhead dominates and results are misleading. Always use large datasets (e.g., `twitter_large_record.json`) for GPU performance evaluation.
 
 ## Note: Pixi Tasks Build Binaries Automatically
 
@@ -211,7 +211,7 @@ pixi run bench-gpu -- --debug-timing benchmark/datasets/twitter_large_record.jso
 
 ### Apples-to-Apples Comparison with cuJSON
 
-[cuJSON](https://github.com/AutomataLab/cuJSON) is the state-of-the-art GPU JSON parser from the academic literature. Our benchmark uses the exact same scope as cuJSON's benchmark to ensure fair comparison.
+[cuJSON](https://github.com/AutomataLab/cuJSON) is a GPU JSON parser from the academic literature. Our benchmark uses the exact same scope as cuJSON's benchmark to ensure fair comparison.
 
 #### What Both Benchmarks Measure
 
@@ -244,17 +244,17 @@ Throughput: 4.6 GB/s                 Throughput: 8.2 GB/s
 
 ### Why json is Faster
 
-The **1.8x speedup** comes primarily from **GPU stream compaction**:
+The 1.8x speedup comes primarily from GPU stream compaction:
 
-- **cuJSON approach:** Transfer all structural character data back to CPU
+- cuJSON transfers all structural character data back to CPU
   - Structural chars = ~58% of input = 465MB for 804MB file
   - D2H transfer time: ~160ms
 
-- **json approach:** Use GPU stream compaction to extract only positions
+- json uses GPU stream compaction to extract only positions
   - Position array = ~1M positions × 4 bytes = 4MB
   - D2H transfer time: ~10ms
 
-**Speedup:** 16x reduction in D2H transfer size → 3.2x faster D2H → 1.8x overall speedup
+Speedup: 16x reduction in D2H transfer size → 3.2x faster D2H → 1.8x overall speedup
 
 ### What About the "from host bytes" Row?
 
@@ -420,16 +420,16 @@ benchmark/
 
 ### For Best GPU Performance
 
-1. **Use pinned memory:** Pre-allocate with `HostBuffer` for H2D transfers
-2. **Large files only:** GPU overhead dominates for files <1MB
-3. **Warm-up runs:** First GPU kernel launch has one-time initialization overhead
-4. **Batch processing:** Reuse `DeviceContext` across multiple parses
+1. Use pinned memory: Pre-allocate with `HostBuffer` for H2D transfers
+2. Large files only: GPU overhead dominates for files <1MB
+3. Warm-up runs: First GPU kernel launch has one-time initialization overhead
+4. Batch processing: reuse `DeviceContext` across multiple parses
 
 ### For Best CPU Performance
 
-1. **Small files:** CPU is faster than GPU for files <1MB
-2. **Memory-mapped files:** For very large files, use memory mapping
-3. **Batch processing:** Parse multiple files in parallel with threading
+1. Small files: CPU is faster than GPU for files <1MB
+2. Memory-mapped files: For very large files, use memory mapping
+3. Batch processing: parse multiple files in parallel with threading
 
 ## Troubleshooting
 
