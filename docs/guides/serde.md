@@ -7,7 +7,7 @@ summary: Serialize and deserialize Mojo structs directly to and from JSON bytes 
 
 # Reflection & Zero-Copy Serde
 
-`json.reflection` uses Mojo's compile-time struct reflection to serialize and deserialize ordinary Mojo structs straight to and from raw JSON bytes — skipping intermediate `Value` trees and `Document` tapes completely.
+`json.reflection` uses Mojo's compile-time struct reflection to serialize and deserialize ordinary Mojo structs straight to and from raw JSON bytes, without intermediate `Value` trees or `Document` tapes.
 
 ## Basic struct serialization & deserialization
 

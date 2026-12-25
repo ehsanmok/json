@@ -7,7 +7,7 @@ summary: Head-to-head CPU benchmarks vs native C++ simdjson, GPU benchmarks vs c
 
 # Performance Deep Dive
 
-This document explains why json is faster than existing parsers and the key optimizations that make it possible.
+This document explains the optimizations that make json fast.
 
 ## GPU: lean pipeline across NVIDIA / AMD / Apple
 
@@ -27,7 +27,7 @@ bench-gpu benchmark/datasets/twitter_large_record.json`; pass
 
 | Optimization | Impact | Description |
 |--------------|--------|-------------|
-| **GPU Stream Compaction** | 🔥 **Main speedup** | Reduces D2H transfer from ~160 MB to ~4 MB of position indices |
+| **GPU Stream Compaction** | Main speedup | Reduces D2H transfer from ~160 MB to ~4 MB of position indices |
 | **Pinned Memory** | H2D: ~15 ms | Uses `HostBuffer` for fast host-to-device transfer |
 | **Lean pipeline** | unifies all backends | One fused kernel + positions-only stream compaction. No popcount + hierarchical prefix-sum cascade (the in-string mask is applied CPU-side by the tape adapter, byte-by-byte), no `pair_pos` array (the tape adapter does not need bracket pairs), no `char_types` companion stream out of the GPU. Same pipeline on NVIDIA, AMD, and Apple Metal. |
 | **Fused Kernel** | Lower overhead | Single kernel emits both the `{}[]:,` structural bitmap and the `{}[]` open-close bitmap. |
@@ -36,19 +36,19 @@ bench-gpu benchmark/datasets/twitter_large_record.json`; pass
 
 ### The Problem with cuJSON
 
-cuJSON transfers **all structural character data** back to CPU:
+cuJSON transfers all structural character data back to CPU:
 
 - Input: 804MB JSON file
-- Structural chars: ~58% of input = **465MB transfer**
-- D2H time: **~160ms** (bottleneck)
+- Structural chars: ~58% of input = 465MB transfer
+- D2H time: ~160ms (bottleneck)
 
 ### json's Solution
 
-json uses **GPU stream compaction** to extract only position indices:
+json uses GPU stream compaction to extract only position indices:
 
 - Input: 804MB JSON file
-- Position array: ~1 million positions × 4 bytes = **4MB transfer**
-- D2H time: **minimal** (116x smaller data transfer)
+- Position array: ~1 million positions × 4 bytes = 4MB transfer
+- D2H time: minimal (116x smaller data transfer)
 
 This is the primary reason for the 2x overall speedup.
 
@@ -111,14 +111,14 @@ four rows so you can see where time goes across the pipeline:
 
 ### Why Four Rows?
 
-1. **Pinned wall-clock (~108 ms, ~7.8 GB/s):** apples-to-apples with cuJSON
+1. Pinned wall-clock (~108 ms, ~7.8 GB/s): apples-to-apples with cuJSON
    (both assume pinned input). This is the headline GPU-parse number.
-2. **Pinned device-only (~107 ms, ~7.9 GB/s):** timed via
+2. Pinned device-only (~107 ms, ~7.9 GB/s): timed via
    `DeviceContext.execution_time` (CUDA events). Use this to compare
    against kernel-only timings from other frameworks.
-3. **from host bytes (~240 ms, ~3.5 GB/s):** adds the realistic
+3. from host bytes (~240 ms, ~3.5 GB/s): adds the realistic
    host→pinned memcpy (~130 ms for 804 MB on DDR5).
-4. **Full `loads[target='gpu'] (from json.gpu)` (~4.4 s, ~0.19 GB/s):** adds the
+4. Full `loads[target='gpu'] (from json.gpu)` (~4.4 s, ~0.19 GB/s): adds the
    CPU-bound tape adapter and `Value` tree construction over 66M
    structurals on top of everything.
 
@@ -152,7 +152,7 @@ in-string mask and does not produce a `char_types` companion stream
 (which would have been a ~66 MB D2H copy on `twitter_large_record`).
 `gpu/tape_adapter.mojo` walks the byte stream once on the CPU to
 apply the escape state machine and feeds stage 2 of the CPU pipeline
-to construct the tape -- the same stage 2 the CPU-only path uses.
+to construct the tape: the same stage 2 the CPU-only path uses.
 
 ## Typed serde
 
@@ -190,32 +190,32 @@ regardless of what the tokens were. That flatness was the tell: it was
 fixed per-token overhead, not work proportional to the data. It is now
 about 15 ns per token on the document shape. In order of effect:
 
-1. **A list is sized once, not grown from nothing.** `List` doubles
+1. A list is sized once, not grown from nothing. `List` doubles
    from capacity zero, so an eight-element array cost four allocations
    and three copies; filling one that way measured 195 ns against 51 ns
    with the capacity right to begin with. JSON does not announce an
    array's length, so eight is reserved on the first element and
    `append` doubles from there.
-2. **Short integers skip the full number scanner.** Reaching a value
+2. Short integers skip the full number scanner. Reaching a value
    through the scanner cost four outlined calls, a vector peek for an
    eight-digit block a short integer never has, and a forty-eight byte
    token to unpack. `read_int` now commits when it has itself
-   established the whole token -- optional minus, leading digit in
+   established the whole token (optional minus, leading digit in
    1-9, at most eighteen digits, a terminator that cannot continue a
-   number -- and defers everything else to the scanner, which stays
+   number) and defers everything else to the scanner, which stays
    the only authority on the grammar and its messages.
-3. **A string is scanned once.** Finding the closing quote and
+3. A string is scanned once. Finding the closing quote and
    classifying the body were separate passes, and the second only
    vectorizes at sixteen bytes, which real keys and values are not.
    They are fused; the flags are masked to the bytes before the quote,
    without which a control character in the *next* token would be
    attributed to this string.
-4. **Each byte between members is looked at once.** `next_member` ran
+4. Each byte between members is looked at once. `next_member` ran
    the whitespace scan three times per member from positions where
    nothing had been consumed.
-5. **A number's digits are accumulated while being validated**, rather
+5. A number's digits are accumulated while being validated, rather
    than walked once for the grammar and again for the value.
-6. **Field names are matched at compile time**, with the reader passed
+6. Field names are matched at compile time, with the reader passed
    immutably so the unrolled match loop does not reload its state after
    every candidate.
 
@@ -223,18 +223,18 @@ about 15 ns per token on the document shape. In order of effect:
 
 Writing floats is still the heaviest scalar operation on telemetry-like
 workloads (32 floats per record), but `v0.5.0` replaced the older
-Grisu2 implementation with **Schubfach** (`json/dtoa.mojo`):
+Grisu2 implementation with Schubfach (`json/dtoa.mojo`):
 
-1. **Exact shortest round-trip with zero fallback.** Schubfach scales
+1. Exact shortest round-trip with zero fallback. Schubfach scales
    the IEEE-754 mantissa by a single 128-bit cached power of 10
    (`pow10` table), tests at most two candidate intervals, and always
    produces the shortest decimal representation that rounds back to
-   the exact `Float64` bit pattern -- no multi-precision Dragonbox/bignum
+   the exact `Float64` bit pattern. No multi-precision Dragonbox/bignum
    fallback path is needed.
-2. **2-digit table emission.** Both `dtoa.mojo` and `JsonWriter`'s
+2. 2-digit table emission. Both `dtoa.mojo` and `JsonWriter`'s
    integer formatter emit digits two at a time from a 200-byte lookup
    table, halving division/modulo work on every number.
-3. **SIMD string-escape scanning in `JsonWriter`.** `write_string`
+3. SIMD string-escape scanning in `JsonWriter`. `write_string`
    scans 16/32 bytes at a time for quotes, backslashes, and control
    characters (`< 0x20`), copying clean chunks directly into the
    writer's byte buffer with a single `memcpy`.
@@ -244,11 +244,11 @@ Grisu2 implementation with **Schubfach** (`json/dtoa.mojo`):
 For workloads that want to avoid per-string heap allocations even on
 typed structs:
 
-- **Read side:** `BorrowedStr[origin]` + `deserialize_json_borrowed`
+- Read side: `BorrowedStr[origin]` + `deserialize_json_borrowed`
   borrows unescaped JSON string fields directly as slices into the
   input `Span[UInt8, origin]`, allocating an owned `String` only when
   a field actually contains backslash escapes.
-- **Write side:** `JsonStr`, `JsonSlice`, `JsonRef`, `JsonMappedSlice`,
+- Write side: `JsonStr`, `JsonSlice`, `JsonRef`, `JsonMappedSlice`,
   `JsonIndexedArray`, and `ValidatedRawJson` let callers serialize
   existing buffers directly through `JsonWriter` without copying into
   intermediate owned structs or `List[String]`s.
@@ -257,14 +257,14 @@ typed structs:
 
 json exposes three CPU read paths backed by the same SIMD primitives:
 
-1. **`loads(target='cpu')` + `Value`** -- pure-Mojo two-pass parser
+1. `loads(target='cpu')` + `Value`: pure-Mojo two-pass parser
    emitting a packed `Document` tape wrapped in an `ArcPointer`-shared
    `Value` view. Best for general DOM navigation, JSONPath/Patch/Schema,
    and copy-on-write mutation (`doc.set_at("/a/b", v)`).
-2. **`parse_document` + `ValueRef`** -- parses into the same `Document`
+2. `parse_document` + `ValueRef`: parses into the same `Document`
    tape and traverses via borrowed `ValueRef[origin]` handles with zero
    `ArcPointer` refcount traffic and zero-copy `string_span()` reads.
-3. **`on_demand` / `on_demand_ndjson`** -- zero-tape forward cursor
+3. `on_demand` / `on_demand_ndjson`: zero-tape forward cursor
    over raw UTF-8 bytes with chained indexing, RFC 6901 JSON Pointer
    (`at` / `try_at`), and `.decode[T]()` into reflection structs.
 
@@ -279,8 +279,8 @@ same `Document` shape, so CPU and GPU share one DOM representation.
 parser as the reference, then the Mojo parser, both under the same
 protocol:
 
-* **3 warmup + 100 measured iterations** per workload.
-* Throughput reported as **min-time-derived GB/s** (matches the
+* 3 warmup + 100 measured iterations per workload.
+* Throughput reported as min-time-derived GB/s (matches the
   upstream simdjson convention).
 * Mojo's parser consumes its input by value, so the bench loop
   pre-builds a `List[String]` of independent copies outside the
@@ -296,14 +296,14 @@ protocol:
 
 Four workloads:
 
-* **`parse_only`** -- `loads(...)` and peek the root tag. Measures
+* `parse_only`: `loads(...)` and peek the root tag. Measures
   full two-pass DOM parse cost in isolation.
-* **`parse_trav_ref`** -- `parse_document(...)` + recursively visit
+* `parse_trav_ref`: `parse_document(...)` + recursively visit
   every leaf via `ValueRef` (`string_span()` / scalar getters). Measures
   full DOM parse + traversal with zero refcount overhead.
-* **`ondemand_find`** -- `on_demand(...)` zero-tape cursor scan over
+* `ondemand_find`: `on_demand(...)` zero-tape cursor scan over
   the document.
-* **`parse_traverse`** -- `loads(...)` + recursively visit every leaf
+* `parse_traverse`: `loads(...)` + recursively visit every leaf
   via the `ArcPointer`-backed `Value` API (`array_items` /
   `object_items` / `*_value`).
 
@@ -321,8 +321,8 @@ Head-to-head comparison via `pixi run -e dev bench-cpu <file>` (3 warmup + 100 m
 | `citm_catalog.json` | 1.7 MB | `parse_trav_ref` / `parser_trav` | 0.884 ms / 1.94 GB/s | **0.742 ms / 2.33 GB/s** (+20%) | 0.510 ms / 3.39 GB/s |
 | `citm_catalog.json` | 1.7 MB | `ondemand_find` / `parser_ondem` | 0.753 ms / 2.29 GB/s | **0.448 ms / 3.86 GB/s** (+68%) | 0.253 ms / 6.83 GB/s |
 
-* Isolated Stage-1 SIMD throughput (reusable index): **5.62 GB/s** on `twitter.json` and **6.28 GB/s** on `citm_catalog.json`.
-* `parser_trav` (`Parser.parse` + `ValueRef` full-tree walk) reaches **~63–69% of native AVX-512 C++ `simdjson` `parse_traverse`** throughput in pure Mojo.
+* Isolated Stage-1 SIMD throughput (reusable index): 5.62 GB/s on `twitter.json` and 6.28 GB/s on `citm_catalog.json`.
+* `parser_trav` (`Parser.parse` + `ValueRef` full-tree walk) reaches ~63–69% of native AVX-512 C++ `simdjson` `parse_traverse` throughput in pure Mojo.
 * `parse_traverse` pays per-node `ArcPointer` refcount and `String`
   materialization when walking through owned `Value` handles; switching
   hot read loops to `Parser` / `parse_document` + `ValueRef` (or `Value.string_span()`)
@@ -338,58 +338,52 @@ Head-to-head comparison via `pixi run -e dev bench-cpu <file>` (3 warmup + 100 m
 
 Stage 1 (structural indexing, UTF-8 validation, escape tracking):
 
-1. **PSHUFB nibble classifier + parallel direct quote/backslash compares** --
-   two `SIMD._dynamic_shuffle` lookups classify `{ } [ ] : ,` and whitespace
+1. PSHUFB nibble classifier + parallel direct quote/backslash compares: two `SIMD._dynamic_shuffle` lookups classify `{ } [ ] : ,` and whitespace
    while `chunk.eq(0x22)` and `chunk.eq(0x5C)` run in parallel with zero
    dependency on the shuffle chain.
-2. **Hardware CLMUL prefix-XOR (`json/cpu/simd_clmul.mojo`)** --
-   uses x86 `pclmulqdq` (`llvm.x86.pclmulqdq`) and ARM64 `pmull`
+2. Hardware CLMUL prefix-XOR (`json/cpu/simd_clmul.mojo`): uses x86 `pclmulqdq` (`llvm.x86.pclmulqdq`) and ARM64 `pmull`
    (`llvm.aarch64.neon.pmull64`) to compute the 64-bit in-string mask
    in a single instruction, with a portable 6-shift fallback on other
    targets.
-3. **AVX-512 `vpcompressd` bit-flattening** -- uses
+3. AVX-512 `vpcompressd` bit-flattening: uses
    `llvm.x86.avx512.mask.compress.v16i32` (4×16 lanes, persistent
    register base offset) on AVX-512 hosts and an 8-wide unrolled
    branchless `tzcnt` loop on AVX2/NEON, running the 64-byte loop
    completely branchlessly.
-4. **Fused SIMD UTF-8 validation, escape flags, and sentinel padding** --
-   validates UTF-8 (ASCII fast skip), detects control chars and unclosed
+4. Fused SIMD UTF-8 validation, escape flags, and sentinel padding: validates UTF-8 (ASCII fast skip), detects control chars and unclosed
    strings, stamps `POS_HAS_ESCAPE` on escaped quotes, and appends 4
    sentinel slots past `out_len` in one pass.
 
 Stage 2 (zero-rescan tape emission, flat arena & number parsing):
 
-5. **Compile-time specialized `clean_doc` walker & pre-sized buffers** --
-   `_walk_fused_impl[clean_doc: Bool]` eliminates runtime clean-doc branches,
+5. Compile-time specialized `clean_doc` walker & pre-sized buffers: `_walk_fused_impl[clean_doc: Bool]` eliminates runtime clean-doc branches,
    pre-sizes `doc.tape`, `headers_scratch`, and the raw-pointer `_Frame`
    stack to remove inner-loop capacity checks, and eliminates double loads
    across `,` -> object-key transitions.
-6. **Zero-copy clean strings + flat `unescaped_buf` arena** --
-   clean strings/keys slice `Document.input` directly (`TAPE_TAG_STRING` /
+6. Zero-copy clean strings + flat `unescaped_buf` arena: clean strings/keys slice `Document.input` directly (`TAPE_TAG_STRING` /
    `TAPE_TAG_KEY_INLINE`), while escaped strings/keys unescape in a single
    SIMD pass (`validate_and_unescape_into`) straight into `Document.unescaped_buf`
    (`TAPE_TAG_STRING_ARENA` / `TAPE_TAG_KEY_ARENA`) with zero per-string
    heap allocations.
-7. **Exact 0-ULP Eisel-Lemire float parser (`json/cpu/number_parse.mojo`,
-   `json/cpu/pow5_table.mojo`)** -- parses IEEE-754 `Float64` values in
+7. Exact 0-ULP Eisel-Lemire float parser (`json/cpu/number_parse.mojo`,
+   `json/cpu/pow5_table.mojo`): parses IEEE-754 `Float64` values in
    pure Mojo using a 128-bit `pow5` lookup table with an exact
    big-integer fallback for the rare halfway boundary cases, avoiding
    `atof` and temporary string allocations on the hot path.
-8. **SWAR 8-digit integer parser & inline delimiter checks** -- 8 ASCII
+8. SWAR 8-digit integer parser & inline delimiter checks: 8 ASCII
    digit bytes loaded as a `SIMD[UInt8, 8]`, multiplied by a power-of-10
    vector, reduced with a single `reduce_add`, plus fast inline checks
    for `,` / `}` / `]` to skip structural-index reloads on dense scalars.
-9. **Reusable `Parser` workspace & Stage-1 indexed On-Demand** --
-   `Parser` reuses Stage-1, tape, scratch, stack, and arena allocations
+9. Reusable `Parser` workspace & Stage-1 indexed On-Demand: `Parser` reuses Stage-1, tape, scratch, stack, and arena allocations
    across calls; `on_demand` / `Parser.iterate` skip unwanted containers
    via a branchless dual-counter walk over the Stage-1 structural index.
 
 ### Remaining opportunities to close the gap to AVX-512 C++ `simdjson`
 
-1. **Single-position string indexing** -- `simdjson` emits only the opening
+1. Single-position string indexing: `simdjson` emits only the opening
    quote per string (reducing Stage-1 output volume by ~35% on string-heavy
    corpora like `twitter.json`).
-2. **Padded input buffers (`SIMDJSON_PADDING`)** -- guaranteeing 64
+2. Padded input buffers (`SIMDJSON_PADDING`): guaranteeing 64
    readable trailing padding bytes would eliminate tail bounds checks
    in Stage 1, Stage 2, and `OnDemand` scalar loops.
 
@@ -423,7 +417,7 @@ Using `HostBuffer` (pinned memory) for H2D transfers:
 
 - Pinned: ~15ms for 804MB
 - Pageable: ~110ms for 804MB
-- **Speedup:** 7.3x faster
+- Speedup: 7.3x faster
 
 ### 3. Block-level Prefix Sums (stream compaction)
 
@@ -456,10 +450,10 @@ stage 2 already needs runs the correct escape state machine.
 
 ### 6. Hybrid GPU/CPU Pipeline
 
-- **GPU:** parallel bitmap operations + stream compaction.
-- **CPU:** the escape state machine + tape construction in the
+- GPU: parallel bitmap operations + stream compaction.
+- CPU: the escape state machine + tape construction in the
   existing stage 2 pass.
-- **Key insight:** keep the GPU on the work it parallelises well
+- Key insight: keep the GPU on the work it parallelises well
   (structural classification + scatter), and let the CPU handle
   byte-by-byte state that doesn't parallelise cleanly inside a
   single 32-byte chunk.
@@ -468,9 +462,9 @@ stage 2 already needs runs the correct escape state machine.
 
 GPU performance can vary between runs due to:
 
-- **Cold-start overhead:** First GPU run ~200ms slower (GPU initialization)
-- **Thermal throttling:** GPU frequency varies with temperature
-- **Scheduling:** CUDA stream scheduling can introduce variance
+- Cold-start overhead: First GPU run ~200ms slower (GPU initialization)
+- Thermal throttling: GPU frequency varies with temperature
+- Scheduling: CUDA stream scheduling can introduce variance
 
 **Solution:** Always measure with warm-up runs and report averages.
 
@@ -478,13 +472,13 @@ GPU performance can vary between runs due to:
 
 Potential improvements for even better performance:
 
-1. **Apple UMA-aware single-buffer pipeline:** drop the H2D leg on
+1. Apple UMA-aware single-buffer pipeline: drop the H2D leg on
    unified-memory hosts by writing directly into a unified-memory
    `DeviceBuffer`.
-2. **Multi-GPU / multi-stream overlap:** launch the next chunk's
+2. Multi-GPU / multi-stream overlap: launch the next chunk's
    H2D while the previous chunk's kernel runs.
-3. **Streaming parser:** Process chunks as they arrive.
-4. **Zero-copy Value tree:** Build tree directly on GPU memory.
+3. Streaming parser: Process chunks as they arrive.
+4. Zero-copy Value tree: Build tree directly on GPU memory.
 
 ## Benchmark Reproducibility
 
@@ -504,14 +498,14 @@ pixi run -e dev build-cujson
 pixi run bench-gpu-cujson benchmark/datasets/twitter_large_record.json
 ```
 
-See [benchmark/readme.md](../benchmark/readme.md) for complete setup instructions.
+See [benchmark/README.md](https://github.com/ehsanmok/json/blob/main/benchmark/README.md) for complete setup instructions.
 
 ## Hardware Requirements
 
-- **GPU:** NVIDIA (CUDA 7.0+, tested on B200, H100, A100), AMD (ROCm 6+, tested on MI355X), or Apple Silicon (Metal, tested on M3 Pro).
-- **CUDA:** Latest CUDA toolkit (for NVIDIA).
-- **Apple Metal:** Xcode with Metal Toolchain registered. On Xcode 26.x, run `xcodebuild -downloadComponent MetalToolchain` once if `mojo build` reports `Metal Compiler failed to compile metallib`.
-- **Memory:** At least 2x your largest JSON file size (for GPU buffers).
+- GPU: NVIDIA (CUDA 7.0+, tested on B200, H100, A100), AMD (ROCm 6+, tested on MI355X), or Apple Silicon (Metal, tested on M3 Pro).
+- CUDA: Latest CUDA toolkit (for NVIDIA).
+- Apple Metal: Xcode with Metal Toolchain registered. On Xcode 26.x, run `xcodebuild -downloadComponent MetalToolchain` once if `mojo build` reports `Metal Compiler failed to compile metallib`.
+- Memory: At least 2x your largest JSON file size (for GPU buffers).
 
 ## References
 

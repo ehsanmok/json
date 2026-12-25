@@ -2,12 +2,12 @@
 title: Getting Started
 section: Start here
 order: 1
-summary: High-performance JSON for Mojo — install json, parse and serialize your first documents, and pick the right read path.
+summary: High-performance JSON for Mojo. Install json, parse and serialize your first documents, and pick the right read path.
 ---
 
 # Getting Started
 
-**High-performance JSON for Mojo** — pure-Mojo two-pass CPU parser, GPU-accelerated parsing on NVIDIA, AMD, and Apple Metal, tape-backed `Document` shared by every backend, reflection serde with zero boilerplate, and JSONPath, JSON Pointer, JSON Patch, and JSON Schema implemented against their specifications rather than approximated. The simdjson FFI shim is opt-in for the cases where you need it.
+`json` is a JSON library for Mojo. It has a pure-Mojo two-pass CPU parser, GPU parsing on NVIDIA, AMD, and Apple Metal, a tape-backed `Document` shared by every backend, reflection serde, and JSONPath, JSON Pointer, JSON Patch, and JSON Schema. The simdjson FFI shim is opt-in. New here? Start with the [tutorial](tutorial/01-loads-and-dumps.md).
 
 ```mojo
 from json import loads, dumps
@@ -20,13 +20,13 @@ print(dumps(data, indent="  "))        # pretty print
 
 ## Why json
 
-- **Pure Mojo, zero FFI on the hot path.** The default CPU parser is a 64-byte SIMD two-pass parser that emits a packed `Document` tape with exact float parsing and fused UTF-8 validation — reaching up to 2.8 GB/s DOM and 3.9 GB/s On-Demand in pure Mojo. The simdjson FFI shim is opt-in via `target="cpu-simdjson"`.
-- **Flexible CPU read modes for one representation.** Use `loads` + `Value` for ergonomic DOM access and COW mutation (`doc.set_at("/a/b", v)`), `parse_document` + `ValueRef` for zero-refcount borrowed tape traversal, reusable `Parser` (`parse` / `iterate`) to reuse buffers across calls, or `on_demand` / `on_demand_ndjson` for zero-tape direct scanning with chained indexing, RFC 6901 JSON Pointer (`at` / `try_at`), and `.decode[T]()`.
-- **GPU that wins on big files.** Up to 13 GB/s on AMD MI355X, 7.8 GB/s on NVIDIA B200, and 3.1 GB/s on Apple M3 Pro; see [Performance](performance.md).
-- **Reflection serde with no boilerplate.** `serialize_json(struct)` and `deserialize_json[T](json)` walk struct fields at compile time, with zero-copy `BorrowedStr` support via `deserialize_json_borrowed` and single-type overrides via `JsonSerializable` / `JsonDeserializable`.
-- **Strict where it matters, lenient where it asks for it.** RFC 8259 by default; opt into comments, trailing commas, and a custom max-depth via `ParserConfig`, or tighten to I-JSON (RFC 7493) with `ParserConfig.interoperable()`.
-- **Conformance is a build gate, not a claim.** RFC 8259, RFC 7493, RFC 6901, RFC 6902, RFC 7396, RFC 9535, RFC 9485, and JSON Schema 2020-12 all run in CI on Linux and macOS with zero unexpected failures.
-- **Fuzzed and sanitized.** Five `mozz` harnesses (parser, simdjson FFI, Value access, JSONPath, NDJSON) plus an AddressSanitizer sweep over the FFI and tape boundaries.
+- The default CPU parser is pure Mojo with no FFI on the hot path. It is a 64-byte SIMD two-pass parser that emits a packed `Document` tape with exact float parsing and fused UTF-8 validation, and reaches up to 2.8 GB/s DOM and 3.9 GB/s On-Demand. The simdjson FFI shim is opt-in via `target="cpu-simdjson"`.
+- One representation has several CPU read modes. Use `loads` + `Value` for ergonomic DOM access and COW mutation (`doc.set_at("/a/b", v)`), `parse_document` + `ValueRef` for zero-refcount borrowed tape traversal, reusable `Parser` (`parse` / `iterate`) to reuse buffers across calls, or `on_demand` / `on_demand_ndjson` for zero-tape direct scanning with chained indexing, RFC 6901 JSON Pointer (`at` / `try_at`), and `.decode[T]()`.
+- On big files the GPU reaches up to 13 GB/s on AMD MI355X, 7.8 GB/s on NVIDIA B200, and 3.1 GB/s on Apple M3 Pro; see [Performance](performance.md).
+- Reflection serde needs no mapping code. `serialize_json(struct)` and `deserialize_json[T](json)` walk struct fields at compile time, with zero-copy `BorrowedStr` support via `deserialize_json_borrowed` and single-type overrides via `JsonSerializable` / `JsonDeserializable`.
+- Parsing follows RFC 8259 by default; opt into comments, trailing commas, and a custom max-depth via `ParserConfig`, or tighten to I-JSON (RFC 7493) with `ParserConfig.interoperable()`.
+- Conformance is a build gate: RFC 8259, RFC 7493, RFC 6901, RFC 6902, RFC 7396, RFC 9535, RFC 9485, and JSON Schema 2020-12 all run in CI on Linux and macOS with zero unexpected failures.
+- Five `mozz` fuzz harnesses (parser, simdjson FFI, Value access, JSONPath, NDJSON) run alongside an AddressSanitizer sweep over the FFI and tape boundaries.
 
 ## Install
 
@@ -74,7 +74,7 @@ var data = loads[target="gpu"](huge_json)
 var file = load[target="gpu"]("huge.json")
 ```
 
-Same `loads` and `target` parameter as `json.loads` — every non-GPU target forwards to the CPU parser, so switching backends is a change of import rather than a change of call. Read the [MAX License](https://www.modular.com/legal/max-license) before adding `max-core`.
+Same `loads` and `target` parameter as `json.loads`: every non-GPU target forwards to the CPU parser, so switching backends is a change of import rather than a change of call. Read the [MAX License](https://www.modular.com/legal/max-license) before adding `max-core`.
 
 ## Quick start
 
@@ -123,13 +123,14 @@ var lenient = loads(
 # Custom formatting
 var pretty = dumps(
     strict,
-    SerializerConfig(indent="  ", sort_keys=True, ensure_ascii=True),
+    SerializerConfig(indent="  ", sort_keys=True, escape_unicode=True),
 )
 ```
 
 ## Where to go next
 
-- **[On-Demand & Reusable Parser](guides/ondemand-and-parser.md)** — reusable `Parser`, `ValueRef`, `on_demand`, and `on_demand_ndjson`.
-- **[Reflection & Zero-Copy Serde](guides/serde.md)** — zero-boilerplate struct serialization and zero-copy `BorrowedStr` decoding.
-- **[Architecture](architecture.md)** — tape layout, standards conformance catalogs, and CPU/GPU backend design.
-- **[Performance](performance.md)** — CPU benchmarks vs native C++ `simdjson`, GPU vs `cuJSON`, and optimization breakdown.
+- [Tutorial](tutorial/01-loads-and-dumps.md): seven chapters, from `loads` to streaming.
+- [On-Demand & Reusable Parser](guides/ondemand-and-parser.md): reusable `Parser`, `ValueRef`, `on_demand`, and `on_demand_ndjson`.
+- [Reflection & Zero-Copy Serde](guides/serde.md): zero-boilerplate struct serialization and zero-copy `BorrowedStr` decoding.
+- [Architecture](architecture.md): tape layout, standards conformance catalogs, and CPU/GPU backend design.
+- [Performance](performance.md): CPU benchmarks vs native C++ `simdjson`, GPU vs `cuJSON`, and optimization breakdown.

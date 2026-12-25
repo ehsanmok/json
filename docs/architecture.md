@@ -60,38 +60,7 @@ keeps the import in the caller's hands.
 
 ## System Overview
 
-```mermaid
-graph TB
-    subgraph "Public API"
-        loads["loads(s)"]
-        dumps["dumps(v)"]
-    end
-
-    subgraph "CPU - default (parse_cpu_native_tape)"
-        stage1["Stage 1: scalar | SIMD structural index"]
-        stage2["Stage 2: walk index, emit tape"]
-    end
-
-    subgraph "CPU - simdjson FFI (target='cpu-simdjson')"
-        simdjson["simdjson C++ via FFI"]
-        ffi_adapt["FFI -> Value adapter"]
-    end
-
-    subgraph "GPU - target='gpu' (NVIDIA / AMD)"
-        gpu_kernels["GPU kernels (fused structural scan)"]
-        tape_adapter["gpu/tape_adapter.parse_gpu_to_value"]
-    end
-
-    document["Document + Tape (single source of truth)"]
-
-    loads -->|default| stage1
-    loads -->|cpu-simdjson| simdjson
-    loads -->|gpu| gpu_kernels
-    stage1 --> stage2 --> document
-    simdjson --> ffi_adapt --> document
-    gpu_kernels --> tape_adapter --> document
-    document --> dumps
-```
+![loads sends text to the Mojo, simdjson or GPU parser; all three produce a Document tape that Value reads and dumps writes](diagrams/overview.excalidraw.svg)
 
 `target='gpu'` runs natively on NVIDIA, AMD, and Apple Metal. All
 three backends share the same lean pipeline: `fused_json_kernel`
@@ -99,12 +68,12 @@ emits the raw `{}[]:,` structural bitmap, stream compaction
 extracts positions, and `gpu/tape_adapter.mojo` applies the
 in-string filter on the CPU side using the same byte walk that
 stage 2 needs. There is no GPU-side in-string mask and no CPU
-bracket-matching pass -- the tape adapter consumes only
+bracket-matching pass: the tape adapter consumes only
 `gpu_result.structural`.
 
 ## CPU Backends
 
-### Pure Mojo Backend (Default) -- two-pass parser
+### Pure Mojo Backend (Default) (two-pass parser)
 
 **Implementation:** Stage 1 builds a structural index of every byte
 offset whose character is `{ } [ ] : , "` (outside string literals).
@@ -112,16 +81,16 @@ Stage 2 walks that index to produce a `Value` tree without re-scanning
 bytes for structure.
 
 **Location:**
-- `json/cpu/stage1_scalar.mojo` -- byte-by-byte oracle (canonical;
+- `json/cpu/stage1_scalar.mojo`: byte-by-byte oracle (canonical;
   used for correctness validation of the SIMD path).
-- `json/cpu/stage1.mojo` -- branchless 64-byte SIMD structural index
+- `json/cpu/stage1.mojo`: branchless 64-byte SIMD structural index
   with PSHUFB-style nibble classification, parallel direct quote/backslash
   compares, hardware CLMUL prefix-XOR (`json/cpu/simd_clmul.mojo`),
   fused SIMD UTF-8 & control-char validation (`json/cpu/validate.mojo`),
   AVX-512 `vpcompressd` bit-flattening (8-wide unrolled fallback on
   AVX2/NEON), sentinel lookahead padding, and reusable
   `parse_structural_simd_fused_into`.
-- `json/cpu/stage2.mojo` -- compile-time specialized (`clean_doc`)
+- `json/cpu/stage2.mojo`: compile-time specialized (`clean_doc`)
   zero-rescan index walker; emits a `Document` tape with a flat
   `Document.unescaped_buf` arena (`TAPE_TAG_STRING_ARENA` /
   `TAPE_TAG_KEY_ARENA`, single-pass SIMD `validate_and_unescape_into`),
@@ -130,21 +99,20 @@ bytes for structure.
   validation for trailing commas, double commas, leading zeros, missing
   colons, missing values, unquoted keys, invalid escapes, and trailing
   top-level content.
-- `json/ondemand.mojo` -- Stage-1 indexed On-Demand cursor (`on_demand`,
+- `json/ondemand.mojo`: Stage-1 indexed On-Demand cursor (`on_demand`,
   `OnDemandRef`, `on_demand_ndjson`) with branchless dual-counter
   container skipping matching `simdjson::ondemand` semantics.
-- `json/parser.mojo` -- reusable `Parser` workspace (`parse -> ValueRef`,
+- `json/parser.mojo`: reusable `Parser` workspace (`parse -> ValueRef`,
   `iterate -> OnDemandRef`) sharing pre-allocated Stage-1, tape, scratch,
   and arena buffers across calls.
-- `json/cpu/__init__.parse_cpu_native_tape[force_scalar=False|True]`
-  -- the public CPU entry point; emits a tape-backed `Value` view (or
+- `json/cpu/__init__.parse_cpu_native_tape[force_scalar=False|True]`: the public CPU entry point; emits a tape-backed `Value` view (or
   a raw `Document` via `parse_document`). Default is SIMD; pass
   `force_scalar=True` for differential testing against the scalar
   oracle.
-- `json/ondemand.mojo` -- zero-tape forward cursor (`on_demand` /
+- `json/ondemand.mojo`: zero-tape forward cursor (`on_demand` /
   `on_demand_ndjson`) with chained indexing, RFC 6901 JSON Pointer
   (`at` / `try_at`), and `.decode[T]()`.
-- `tests/test_stage1_equivalence.mojo` -- asserts stage 1 SIMD and
+- `tests/test_stage1_equivalence.mojo`: asserts stage 1 SIMD and
   scalar produce byte-identical position lists, including a
   full-document run against the benchmark corpora.
 
@@ -178,10 +146,10 @@ var data = loads('{"key": "value"}')  # default
 **Implementation:** FFI wrapper around [simdjson](https://github.com/simdjson/simdjson)
 
 **Location:**
-- `json/cpu/simdjson_ffi/` -- C++ wrapper
-- `json/cpu/simdjson_ffi.mojo` -- Mojo FFI bindings
+- `json/cpu/simdjson_ffi/`: C++ wrapper
+- `json/cpu/simdjson_ffi.mojo`: Mojo FFI bindings
 
-**Performance:** ~0.48 GB/s on `twitter.json` -- the FFI marshalling is
+**Performance:** ~0.48 GB/s on `twitter.json`. The FFI marshalling is
 the bottleneck here; if you want the simdjson algorithm without the
 FFI tax, use the default Mojo simd path instead.
 
@@ -200,9 +168,9 @@ var data = loads[target="cpu-simdjson"]('{"key": "value"}')
 
 ### CPU Parsing Flow (default, two-pass)
 
-1. **Stage 1:** scan bytes once, emitting offsets of structural
+1. Stage 1: scan bytes once, emitting offsets of structural
    characters outside strings.
-2. **Stage 2:** walk the structural index in O(structural_count),
+2. Stage 2: walk the structural index in O(structural_count),
    recursively constructing `Value` for objects, arrays, strings,
    numbers, and primitives. No byte-level re-scan.
 3. Return parsed `Value`.
@@ -234,50 +202,28 @@ var data = loads[target="cpu-simdjson"]('{"key": "value"}')
 
 ### GPU Pipeline
 
-```mermaid
-flowchart LR
-    subgraph "Transfer"
-        A[JSON Bytes] -->|H2D| B[GPU Memory]
-    end
-
-    subgraph "GPU Kernels"
-        B --> E[Fused structural bitmap]
-    end
-
-    subgraph "Extract"
-        E --> F[Stream Compaction]
-        F --> G[Position Array]
-    end
-
-    subgraph "Build (CPU)"
-        G --> H[gpu/tape_adapter.parse_gpu_to_value]
-        H --> I[Value via Stage 2]
-    end
-
-    style A fill:#e1f5fe
-    style I fill:#c8e6c9
-```
+![GPU pipeline: bytes go to the device for the structural scan and stream compaction, and positions come back to the CPU to build the tape](diagrams/gpu-pipeline.excalidraw.svg)
 
 ### GPU Parsing Flow
 
-1. **Host-to-Device Transfer:** Copy JSON bytes to GPU using pinned memory (HostBuffer) for fast transfer (~15 ms for 804 MB).
-2. **Fused GPU Kernel:** One kernel emits the raw `{}[]:,` structural bitmap (and the `{}[]` open-close bitmap, currently reserved for future use). The GPU does not build an in-string mask.
-3. **Stream Compaction (GPU):** Extract only the positions of structural characters via popcount + block prefix sum + scatter (~95 ms on B200 at 804 MB).
-4. **Device-to-Host Transfer:** Copy compact position array back to CPU.
-5. **Tape Adapter (CPU):** `gpu/tape_adapter.parse_gpu_to_value` walks the byte stream once to apply the escape state machine, filtering structurals inside string literals, and runs **stage 2** to write tape entries into a `Document`.
-6. **Value:** Returned as a tape-backed view (`Value(doc, tape_idx=0)`) over that `Document`; no extra DOM construction step.
+1. Host-to-Device Transfer: Copy JSON bytes to GPU using pinned memory (HostBuffer) for fast transfer (~15 ms for 804 MB).
+2. Fused GPU Kernel: One kernel emits the raw `{}[]:,` structural bitmap (and the `{}[]` open-close bitmap, currently reserved for future use). The GPU does not build an in-string mask.
+3. Stream Compaction (GPU): Extract only the positions of structural characters via popcount + block prefix sum + scatter (~95 ms on B200 at 804 MB).
+4. Device-to-Host Transfer: Copy compact position array back to CPU.
+5. Tape Adapter (CPU): `gpu/tape_adapter.parse_gpu_to_value` walks the byte stream once to apply the escape state machine, filtering structurals inside string literals, and runs stage 2 to write tape entries into a `Document`.
+6. Value: Returned as a tape-backed view (`Value(doc, tape_idx=0)`) over that `Document`; no extra DOM construction step.
 
 ### Why Hybrid GPU/CPU?
 
-- **GPU excels at:** Parallel bitmap operations and stream compaction.
-- **CPU excels at:** Byte-by-byte state machines (escape tracking) and tape construction with dynamic memory.
-- **Key insight:** GPU stream compaction reduces D2H transfer size (from ~465 MB to a few MB on 804 MB input), and the CPU is fast enough to apply the escape state machine while consuming the compact position array.
+- The GPU is good at parallel bitmap operations and stream compaction.
+- The CPU is good at byte-by-byte state machines (escape tracking) and tape construction with dynamic memory.
+- GPU stream compaction reduces D2H transfer size (from ~465 MB to a few MB on 804 MB input), and the CPU is fast enough to apply the escape state machine while consuming the compact position array.
 
 ## Value Type
 
 The `Value` struct represents any JSON value (null, bool, int, float,
-string, array, object). It carries one of two representations -- a
-tape-backed view over a shared `Document`, or an owned mutable tree --
+string, array, object). It carries one of two representations (a
+tape-backed view over a shared `Document`, or an owned mutable tree),
 and which one it holds is an implementation detail; the whole API
 behaves identically either way. A parsed value converts to the owned
 tree the first time it is mutated, and at most once.
@@ -289,7 +235,7 @@ It behaves the way a JSON value behaves elsewhere:
 - `Bool(v)` is falsy for null, `false`, zero, and any empty string,
   array or object.
 - `"key" in obj` and `3 in arr` test membership.
-- `==` is a **structural deep comparison**: member order does not
+- `==` is a structural deep comparison: member order does not
   matter and `1 == 1.0`, because an object carries no order and JSON
   has one number type. `__hash__` agrees with it, so a `Value` can key
   a `Dict` and a reordered object finds the same bucket.
@@ -436,13 +382,13 @@ pixi run bench-gpu-cujson  # GPU: json vs cuJSON
 
 ## Dependencies
 
-- **Mojo:** Latest nightly (with GPU support), pulled in automatically by `pixi install`
-- **simdjson:** Installed from conda-forge (`simdjson >=4.2.4,<5`). The thin
+- Mojo: Latest nightly (with GPU support), pulled in automatically by `pixi install`
+- simdjson: Installed from conda-forge (`simdjson >=4.2.4,<5`). The thin
   C++ FFI wrapper in `json/cpu/simdjson_ffi/` is auto-built by `pixi install`
   via the activation hook.
-- **sysroot_linux-64:** `>=2.34` (Linux only) so `mojo build` can link
+- sysroot_linux-64: `>=2.34` (Linux only) so `mojo build` can link
   against glibc 2.34 symbols referenced by Mojo's runtime libs.
-- **cuJSON:** Optional; clone manually into `benchmark/cuJSON` for the
+- cuJSON: Optional; clone manually into `benchmark/cuJSON` for the
   head-to-head GPU benchmark. See `benchmark/README.md`.
-- **CUDA:** Required for the GPU backend (any SM70+ NVIDIA GPU works;
+- CUDA: Required for the GPU backend (any SM70+ NVIDIA GPU works;
   the library has also been tested on AMD ROCm and Apple Silicon).
