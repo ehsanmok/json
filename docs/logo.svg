@@ -1,6 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
-  <rect width="32" height="32" rx="7" fill="#18181b"/>
-  <path d="M12.5 8.5C10.5 8.5 9.5 9.6 9.5 11.4V13.4C9.5 14.7 8.8 15.6 7.4 16C8.8 16.4 9.5 17.3 9.5 18.6V20.6C9.5 22.4 10.5 23.5 12.5 23.5" stroke="#f97316" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M19.5 8.5C21.5 8.5 22.5 9.6 22.5 11.4V13.4C22.5 14.7 23.2 15.6 24.6 16C23.2 16.4 22.5 17.3 22.5 18.6V20.6C22.5 22.4 21.5 23.5 19.5 23.5" stroke="#f97316" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="16" cy="16" r="1.75" fill="#fb923c"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="json logo">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#221a14"/>
+      <stop offset="55%" stop-color="#140f0c"/>
+      <stop offset="100%" stop-color="#0a0807"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fdba74" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#f97316" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.55"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="46%" r="46%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.26"/>
+      <stop offset="65%" stop-color="#f97316" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#140f0c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="brace" x1="20" y1="18" x2="108" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fed7aa"/>
+      <stop offset="45%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+    <filter id="softGlow" x="-30%" y="-20%" width="160%" height="140%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded squircle tile -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#glow)"/>
+  <rect x="5" y="5" width="118" height="118" rx="27" stroke="url(#rim)" stroke-width="2"/>
+
+  <!-- The braces of a JSON object -->
+  <g stroke="url(#brace)" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round" filter="url(#softGlow)">
+    <path d="M40 21 C31 21 28 25.5 28 33 V46 C28 52 24.5 55.5 18.5 57 C24.5 58.5 28 62 28 68 V81 C28 88.5 31 93 40 93"/>
+    <path d="M88 21 C97 21 100 25.5 100 33 V46 C100 52 103.5 55.5 109.5 57 C103.5 58.5 100 62 100 68 V81 C100 88.5 97 93 88 93"/>
+  </g>
+
+  <!-- Three members: key, colon, value. One colour per value type -->
+  <g stroke-linecap="round">
+    <g stroke="#fef3c7" stroke-width="6.5">
+      <path d="M42 39 H53"/>
+      <path d="M42 57 H50"/>
+      <path d="M42 75 H55"/>
+    </g>
+    <g fill="#a8a29e">
+      <circle cx="63" cy="36.5" r="2"/><circle cx="63" cy="41.5" r="2"/>
+      <circle cx="63" cy="54.5" r="2"/><circle cx="63" cy="59.5" r="2"/>
+      <circle cx="63" cy="72.5" r="2"/><circle cx="63" cy="77.5" r="2"/>
+    </g>
+    <path d="M72 39 H86" stroke="#4ade80" stroke-width="6.5"/>
+    <path d="M72 57 H81" stroke="#38bdf8" stroke-width="6.5"/>
+    <path d="M72 75 H86" stroke="#c4b5fd" stroke-width="6.5"/>
+  </g>
+
+  <!-- The tape the parser writes: one cell per token -->
+  <g>
+    <rect x="21" y="104" width="10" height="7" rx="2.5" fill="#f97316"/>
+    <rect x="34" y="104" width="14" height="7" rx="2.5" fill="#fef3c7"/>
+    <rect x="51" y="104" width="10" height="7" rx="2.5" fill="#4ade80"/>
+    <rect x="64" y="104" width="14" height="7" rx="2.5" fill="#fef3c7"/>
+    <rect x="81" y="104" width="10" height="7" rx="2.5" fill="#38bdf8"/>
+    <rect x="94" y="104" width="13" height="7" rx="2.5" fill="#f97316"/>
+  </g>
 </svg>
