@@ -59,7 +59,7 @@ Emma
 $['books'][1]
 ```
 
-A path ([RFC 9535](https://datatracker.ietf.org/doc/html/rfc9535)) can select any number of nodes, so a query returns a list. `jsonpath_one` returns a single match. `JSONPath.compile` parses the query once, for running it against many documents.
+A path ([RFC 9535](https://datatracker.ietf.org/doc/html/rfc9535)) can select any number of nodes, so a query returns a list. `jsonpath_one` returns the first match and raises when there is none. `JSONPath.compile` parses the query once, for running it against many documents.
 
 The strings from `paths` are JSONPath's normalized paths, not JSON Pointers. Do not pass them to `at`.
 

@@ -119,4 +119,4 @@ def main() raises:
 
 ## Where to go from here
 
-You have covered the everyday API. The [On-Demand & Reusable Parser](../guides/ondemand-and-parser.md) and [Reflection & Zero-Copy Serde](../guides/serde.md) guides go further on speed, [Architecture](../architecture.md) explains the tape all of this is built on, and the [API reference](https://ehsanmok.github.io/json/) lists every method.
+You have covered the everyday API. The [On-Demand & Reusable Parser](../guides/ondemand-and-parser.md) and [Reflection & Zero-Copy Serde](../guides/serde.md) guides go further on speed, [Architecture](../architecture.md) explains the tape all of this is built on, and the [API reference](https://ehsanmok.github.io/json/json/index.html) lists every method.

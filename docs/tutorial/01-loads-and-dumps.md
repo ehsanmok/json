@@ -74,7 +74,7 @@ The trailing comma is legal in JavaScript and not in JSON ([RFC 8259](https://da
 
 ```mojo
 from std.os import remove
-from json import Value, dump, load, loads
+from json import dump, load, loads
 
 
 def main() raises:
@@ -96,7 +96,7 @@ True
 
 `==` compares structure, not text, so member order and spacing make no difference.
 
-## Common mistake
+## Move the input when you are done with it
 
 `loads` takes its `String` by value, because the parsed document owns its input. If you no longer need the string, pass it with `^` to move it instead of copying it.
 

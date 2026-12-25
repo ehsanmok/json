@@ -16,17 +16,11 @@ from json.prelude import *
 
 
 @fieldwise_init
-struct Server(Defaultable, Movable):
+struct Server(Movable):
     var host: String
     var port: Int
     var tags: List[String]
     var note: Optional[String]
-
-    def __init__(out self):
-        self.host = ""
-        self.port = 0
-        self.tags = List[String]()
-        self.note = None
 
 
 def main() raises:
@@ -63,13 +57,9 @@ from json.prelude import *
 
 
 @fieldwise_init
-struct Point(Defaultable, Movable):
+struct Point(Movable):
     var x: Int
     var y: Int
-
-    def __init__(out self):
-        self.x = 0
-        self.y = 0
 
 
 def main() raises:
@@ -93,11 +83,8 @@ from json.prelude import *
 
 
 @fieldwise_init
-struct Celsius(Defaultable, JsonDeserializable, JsonSerializable, Movable):
+struct Celsius(JsonDeserializable, JsonSerializable, Movable):
     var degrees: Int
-
-    def __init__(out self):
-        self.degrees = 0
 
     def to_json_value(self) raises -> Value:
         return Value(String(self.degrees) + "C")
@@ -109,13 +96,9 @@ struct Celsius(Defaultable, JsonDeserializable, JsonSerializable, Movable):
 
 
 @fieldwise_init
-struct Reading(Defaultable, Movable):
+struct Reading(Movable):
     var room: String
     var temperature: Celsius
-
-    def __init__(out self):
-        self.room = ""
-        self.temperature = Celsius()
 
 
 def main() raises:
