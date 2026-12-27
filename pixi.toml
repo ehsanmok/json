@@ -2,7 +2,7 @@
 authors = ["ehsanmok <ehsanmok@users.noreply.github.com>"]
 channels = ["https://conda.modular.com/max", "conda-forge"]
 name = "json"
-platforms = ["linux-64", "osx-arm64"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 version = "0.5.0"
 preview = ["pixi-build"]
 
@@ -63,6 +63,10 @@ simdjson = ">=4.2.4,<5"
 # against Mojo's shared libs.
 gxx = ">=13"
 sysroot_linux-64 = "2.34.*"
+
+[target.linux-aarch64.dependencies]
+gxx = ">=13"
+sysroot_linux-aarch64 = "2.34.*"
 
 # ------------------------------------------------------------------
 # Dev feature: everything beyond "run the library + tests". Activate via

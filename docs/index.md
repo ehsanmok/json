@@ -48,7 +48,7 @@ json = ">=0.5.0,<0.6"
 pixi install
 ```
 
-Requires [pixi](https://pixi.sh). `mojo` and `simdjson` install as transitive dependencies, and the `simdjson` FFI wrapper is prebuilt in the package for `linux-64` and `osx-arm64`. Nothing from Modular's MAX distribution is installed: the CPU path does not use it.
+Requires [pixi](https://pixi.sh). `mojo` and `simdjson` install as transitive dependencies, and the `simdjson` FFI wrapper is prebuilt in the package for `linux-64`, `linux-aarch64` and `osx-arm64`. Nothing from Modular's MAX distribution is installed: the CPU path does not use it.
 
 For the latest development version from git (requires `preview = ["pixi-build"]` under `[workspace]`):
 
