@@ -57,6 +57,16 @@ def test_int_zero() raises:
     assert_equal(Int(v.int_value()), 0)
 
 
+def test_int_value_of_parsed_non_integer_is_zero() raises:
+    """`int_value()` on a parsed value that is not an integer is 0."""
+    var data = loads('{"s": "Alice", "n": null, "b": true, "f": 1.5, "a": []}')
+    assert_equal(Int(data["s"].int_value()), 0)
+    assert_equal(Int(data["n"].int_value()), 0)
+    assert_equal(Int(data["b"].int_value()), 0)
+    assert_equal(Int(data["f"].int_value()), 0)
+    assert_equal(Int(data["a"].int_value()), 0)
+
+
 def test_float() raises:
     """Test float value."""
     var v = Value(3.14)
