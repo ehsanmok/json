@@ -340,14 +340,20 @@ struct Document(Copyable):
 
     @always_inline
     def get_int(self, tape_idx: Int) -> Int64:
-        """Read an integer entry, inline or pooled."""
+        """Read an integer entry, inline or pooled.
+
+        An entry that is not an integer reads as 0: its payload is not an
+        index into `int_pool`.
+        """
         var entry = self.tape[tape_idx]
         var tag = tape_tag(entry)
         var payload = tape_payload(entry)
         if tag == TAPE_TAG_INT:
             # Sign-extend from 60 bits via arithmetic shift.
             return Int64(payload << 4) >> 4
-        return self.int_pool[Int(payload)]
+        if tag == TAPE_TAG_INT_POOL or tag == TAPE_TAG_UINT:
+            return self.int_pool[Int(payload)]
+        return 0
 
     @always_inline
     def get_uint(self, tape_idx: Int) -> UInt64:
